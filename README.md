@@ -29,11 +29,19 @@ Choose a mode from the menu bar. Changes apply to the next drag.
 
 Drags start with a screenshot. After 90 ms the app can start a video-only ScreenCaptureKit stream for that window. If no usable frame arrives, the screenshot stays visible. Apps may pause video while parked off screen. Resize and maximize effects use screenshots. The animation follows the cursor's display refresh rate independently of capture speed.
 
+### Responsiveness
+
+A title-bar hit has an 8 ms Accessibility budget. A timeout lets macOS handle the gesture normally. Grabbing the same spot within 250 ms of release can reuse the settling animation. Pressing Fn and Control alone keeps the drag active. Center, Fill, Return to Previous Size and arrow shortcuts hand control to macOS.
+
+The menu shows the latest successful drag's mouse-down handler time and the first overlay presentation measured from the first accepted drag event. A dash means no presentation timestamp is available. These values stay in memory. The first rigid move may precede the overlay.
+
+Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the CPU mesh benchmark and the simulated busy-app fallback. Neither measures end-to-end display latency.
+
 ## Permissions
 
 | Permission | Why |
 |---|---|
-| **Accessibility** | Watch mouse events and move windows. |
+| **Accessibility** | Handle mouse gestures, recognize Fn-Control layout shortcuts and move windows. No keystrokes are stored. |
 | **Screen Recording** | Capture the dragged window so it can be drawn deformed. Without it, windows move rigidly. |
 
 ## How it works

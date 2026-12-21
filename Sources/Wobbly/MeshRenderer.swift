@@ -2,6 +2,7 @@
 // Copyright (C) 2026 José Gurruchaga
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import os
 import CoreVideo
 import Metal
 import MetalKit
@@ -82,7 +83,16 @@ final class MeshRenderer {
     private var uvOffset = SIMD2<Float>.zero
     private var shadowInsets = ShadowInsets()
     private var vertices: [SIMD4<Float>] = []
-    private var vertexBuffer: MTLBuffer?
+    // A slot cannot be overwritten until every display using this frame completes.
+    // If the GPU is behind, retain the previous mesh rather than blocking input.
+    private final class Slot: @unchecked Sendable {
+        let buffer: MTLBuffer
+        let readers = OSAllocatedUnfairLock(initialState: 0)
+        init(_ buffer: MTLBuffer) { self.buffer = buffer }
+    }
+    private var slots: [Slot] = []
+    private var currentSlot: Slot?
+    var onPresented: (@Sendable (CFTimeInterval) -> Void)?
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
@@ -150,13 +160,15 @@ final class MeshRenderer {
     }
 
     func update(from deformer: WindowDeformer, tilesX: Int, tilesY: Int) {
-        // The shadow ring adds a row and a column of tiles on each side.
+        let bytes = (tilesX + 3) * (tilesY + 3) * MemoryLayout<SIMD4<Float>>.stride
+        guard let slot = writableSlot(bytes: bytes) else { return }
         prepareIndices(tilesX: tilesX + 2, tilesY: tilesY + 2)
         let outset = (Float(shadowInsets.left), Float(shadowInsets.top), Float(shadowInsets.right), Float(shadowInsets.bottom))
         deformer.fillVertices(tilesX: tilesX, tilesY: tilesY, outset: outset, into: &vertices)
-        // A fresh buffer every frame: the GPU may still be reading the previous frame's.
-        vertexBuffer = device.makeBuffer(bytes: vertices, length: vertices.count * MemoryLayout<SIMD4<Float>>.stride,
-                                         options: .storageModeShared)
+        vertices.withUnsafeBytes { data in
+            slot.buffer.contents().copyMemory(from: data.baseAddress!, byteCount: bytes)
+        }
+        currentSlot = slot
 
         var minP = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
         var maxP = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
@@ -168,12 +180,25 @@ final class MeshRenderer {
         hasScene = texture != nil
     }
 
+    private func writableSlot(bytes: Int) -> Slot? {
+        if let slot = slots.first(where: { $0.buffer.length >= bytes && $0.readers.withLock { $0 == 0 } }) {
+            return slot
+        }
+        slots.removeAll { $0.buffer.length < bytes }
+        guard slots.count < 3,
+              let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else { return nil }
+        let slot = Slot(buffer)
+        slots.append(slot)
+        return slot
+    }
+
     func clearScene() {
         hasScene = false
         sceneBounds = .null
         texture = nil
         cvTexture = nil
-        vertexBuffer = nil
+        currentSlot = nil
+        onPresented = nil
     }
 
     func draw(in view: MTKView, screenRect: CGRect) {
@@ -182,7 +207,7 @@ final class MeshRenderer {
               let commandBuffer = queue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
 
-        if hasScene, let texture, let vertexBuffer, let indexBuffer {
+        if hasScene, let texture, let slot = currentSlot, let indexBuffer {
             var uniforms = Uniforms(
                 origin: SIMD2(Float(screenRect.minX), Float(screenRect.minY)),
                 size: SIMD2(Float(screenRect.width), Float(screenRect.height)),
@@ -190,11 +215,19 @@ final class MeshRenderer {
                 uvOffset: uvOffset,
                 shadow: shadowOpacity)
             encoder.setRenderPipelineState(windowPipeline)
-            encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
+            encoder.setVertexBuffer(slot.buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             // The stream may recycle this IOSurface as soon as the CV wrapper is released.
-            commandBuffer.addCompletedHandler { [cvTexture] _ in withExtendedLifetime(cvTexture) {} }
+            slot.readers.withLock { $0 += 1 }
+            commandBuffer.addCompletedHandler { [cvTexture] _ in
+                withExtendedLifetime(cvTexture) {}
+                slot.readers.withLock { $0 -= 1 }
+            }
+            if let callback = onPresented {
+                onPresented = nil
+                drawable.addPresentedHandler { surface in callback(surface.presentedTime) }
+            }
             encoder.setFragmentTexture(texture, index: 0)
             encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
         }

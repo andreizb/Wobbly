@@ -22,7 +22,7 @@ final class EventTap {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -52,6 +52,11 @@ final class EventTap {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             onDisabled?()
+            return false
+        }
+        if type == .keyDown {
+            // Forward only layout shortcuts. Never consume a keyboard event.
+            if WindowHandoff.isLayoutChord(event.flags) { _ = handler(type, event) }
             return false
         }
         return handler(type, event)

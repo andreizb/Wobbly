@@ -271,17 +271,47 @@ public final class WobblyModel: WindowDeformer {
 
     // MARK: - Sampling
 
-    /// Bicubic Bézier surface with the 16 nodes as control points (like the extension).
-    public func displacement(u: Float, v: Float) -> SIMD2<Float> {
-        let bu = bernstein(u)
-        let bv = bernstein(v)
-        var p = SIMD2<Float>.zero
-        for j in 0..<4 {
-            for i in 0..<4 {
-                p += (bv[j] * bu[i]) * positions[j * 4 + i]
+    /// A bicubic surface is separable. Collapse the four rows once per v, then
+    /// evaluate a single cubic per vertex. Reuse the same edge samples for the shadow.
+    public func fillVertices(tilesX: Int, tilesY: Int, outset: (left: Float, top: Float, right: Float, bottom: Float),
+                             into out: inout [SIMD4<Float>]) {
+        out.removeAll(keepingCapacity: true)
+        out.reserveCapacity((tilesX + 3) * (tilesY + 3))
+        for j in -1...tilesY + 1 {
+            let v: Float = j < 0 ? -outset.top / size.y : j > tilesY ? 1 + outset.bottom / size.y : Float(j) / Float(tilesY)
+            let y = min(1, max(0, v))
+            let row = surfaceRow(y)
+            for i in -1...tilesX + 1 {
+                let u: Float = i < 0 ? -outset.left / size.x : i > tilesX ? 1 + outset.right / size.x : Float(i) / Float(tilesX)
+                let x = min(1, max(0, u))
+                let p = row.sample(x)
+                let edge = SIMD2((u - x) * size.x, (v - y) * size.y)
+                out.append(SIMD4(p.x + edge.x, p.y + edge.y, u, v))
             }
         }
-        return p - (origin + SIMD2(u * size.x, v * size.y))
+    }
+
+    /// Bicubic Bézier surface with the 16 nodes as control points (like the extension).
+    public func displacement(u: Float, v: Float) -> SIMD2<Float> {
+        surfaceRow(v).sample(u) - (origin + SIMD2(u * size.x, v * size.y))
+    }
+
+    private struct SurfaceRow {
+        let a, b, c, d: SIMD2<Float>
+        @inline(__always) func sample(_ u: Float) -> SIMD2<Float> {
+            let w = bernstein(u)
+            return (a * w.x + b * w.y) + (c * w.z + d * w.w)
+        }
+    }
+
+    @inline(__always) private func surfaceRow(_ v: Float) -> SurfaceRow {
+        let b = bernstein(v)
+        @inline(__always) func column(_ i: Int) -> SIMD2<Float> {
+            let upper = positions[i] * b.x + positions[i + 4] * b.y
+            let lower = positions[i + 8] * b.z + positions[i + 12] * b.w
+            return upper + lower
+        }
+        return SurfaceRow(a: column(0), b: column(1), c: column(2), d: column(3))
     }
 }
 

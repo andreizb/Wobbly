@@ -22,6 +22,22 @@ final class WindowList {
 enum WindowLocator {
     private static let ownPID = ProcessInfo.processInfo.processIdentifier
 
+    /// Prefer the event's target over enumerating every visible window. Some taps don't
+    /// populate these fields. Preserve the full stacking/overlay checks in that case.
+    static func mouseTarget(_ event: CGEvent, in list: WindowList) -> WindowInfo? {
+        let target = event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
+        let top = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+        if target > 0, target == top, let id = CGWindowID(exactly: target),
+           let entries = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
+           let entry = entries.first, let info = parse(entry), info.id == id, info.pid != ownPID,
+           entry[kCGWindowLayer as String] as? Int == 0,
+           (entry[kCGWindowAlpha as String] as? Double ?? 1) >= 0.01,
+           info.frame.width >= 80, info.frame.height >= 40, info.frame.contains(event.location) {
+            return info
+        }
+        return window(at: event.location, in: list)
+    }
+
     /// Frontmost normal window (layer 0) under `point`. If the first thing there is a menu,
     /// the Dock or another special layer, returns nil so the click isn't hijacked.
     static func window(at point: CGPoint, in list: WindowList = WindowList()) -> WindowInfo? {

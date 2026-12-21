@@ -6,6 +6,26 @@ import XCTest
 @testable import Wobbly
 
 final class WindowHandoffTests: XCTestCase {
+    func testRegrabRequiresTheOriginalValidatedPointAndRecentRelease() {
+        let point = CGPoint(x: 200, y: 20)
+        XCTAssertTrue(WindowHandoff.canRegrab(anchor: point, local: point, elapsed: 0.08))
+        XCTAssertFalse(WindowHandoff.canRegrab(anchor: nil, local: point, elapsed: 0.08))
+        XCTAssertFalse(WindowHandoff.canRegrab(anchor: point, local: CGPoint(x: 204, y: 20), elapsed: 0.08))
+        XCTAssertFalse(WindowHandoff.canRegrab(anchor: point, local: point, elapsed: 0.3))
+    }
+
+    func testOnlyLayoutCommandsInterruptDragging() {
+        let chord: CGEventFlags = [.maskControl, .maskSecondaryFn]
+        for key: Int64 in [3, 8, 15, 123, 124, 125, 126] {
+            XCTAssertTrue(WindowHandoff.isLayoutCommand(chord, keyCode: key))
+            XCTAssertFalse(WindowHandoff.isLayoutCommand(.maskControl, keyCode: key))
+        }
+        XCTAssertFalse(WindowHandoff.isLayoutCommand(chord, keyCode: 63)) // Fn
+        XCTAssertFalse(WindowHandoff.isLayoutCommand(chord, keyCode: 59)) // Control
+        XCTAssertFalse(WindowHandoff.isLayoutCommand(chord.union(.maskCommand), keyCode: 8))
+        XCTAssertFalse(WindowHandoff.isLayoutCommand(chord, keyCode: 49))
+    }
+
     func testCenterChordWinsEvenWithAnotherModifier() {
         XCTAssertTrue(WindowHandoff.isLayoutChord([.maskControl, .maskSecondaryFn]))
         XCTAssertTrue(WindowHandoff.isLayoutChord([.maskSecondaryFn, .maskControl, .maskShift]))

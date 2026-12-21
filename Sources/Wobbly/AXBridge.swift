@@ -66,6 +66,24 @@ enum AXBridge {
         kAXWindowRole as String, kAXToolbarRole as String, kAXGroupRole as String, kAXStaticTextRole as String,
     ]
 
+    // Only the owning app can answer whether a point is a toolbar control. A busy
+    // app must get native input instead of stalling the event tap for its AX timeout.
+    private final class HitResult: @unchecked Sendable {
+        var window: AXUIElement?
+    }
+
+    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint) -> AXUIElement? {
+        let result = HitResult()
+        let deadline = DispatchTime.now() + .milliseconds(8)
+        let work = DispatchWorkItem {
+            guard DispatchTime.now() < deadline else { return }
+            result.window = titleBarWindow(info, at: point)
+        }
+        queue(for: info.pid).async(execute: work)
+        guard work.wait(timeout: deadline) == .success else { return nil }
+        return result.window
+    }
+
     /// Return the hit-tested window so the drag can reuse it after checking the CGWindowID.
     /// The bar height is inferred from the close button, which macOS centers vertically in it;
     /// windows without a close button (games, borderless windows) are skipped.
@@ -79,7 +97,9 @@ enum AXBridge {
 
         let height = 2 * (closeFrame.midY - info.frame.minY)
         guard height >= 20, height <= 120, point.y - info.frame.minY <= height else { return nil }
-        guard !hasFocusedSheet(window, pid: info.pid) else { return nil }
+        guard !hasFocusedSheet(window, pid: info.pid), windowID(of: window) == info.id,
+              !isFullScreen(window) else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0)
         return window
     }
 

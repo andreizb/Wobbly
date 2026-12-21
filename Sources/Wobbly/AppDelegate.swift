@@ -173,6 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Reset to Defaults", action: #selector(resetToDefaults), keyEquivalent: ""))
         menu.addItem(.separator())
 
+        if let input = controller?.lastInputMS {
+            let frame = controller?.lastFrameMS.map { String(format: "%.1f ms", $0) } ?? "—"
+            menu.addItem(NSMenuItem(title: String(format: "Input %.1f ms  ·  First frame %@", input, frame),
+                                    action: nil, keyEquivalent: ""))
+        }
         if controller == nil {
             menu.addItem(NSMenuItem(title: "Metal Unavailable", action: nil, keyEquivalent: ""))
         }

@@ -14,6 +14,7 @@ public protocol WindowDeformer: AnyObject {
     var isSettled: Bool { get }
     func step(_ dt: Float)
     func snapToRest()
+    func fillVertices(tilesX: Int, tilesY: Int, outset: (left: Float, top: Float, right: Float, bottom: Float), into out: inout [SIMD4<Float>])
     /// Displacement from the rigid frame at (u, v) ∈ [0, 1]².
     func displacement(u: Float, v: Float) -> SIMD2<Float>
 }

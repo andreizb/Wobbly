@@ -8,6 +8,21 @@ enum WindowHandoff {
         flags.contains([.maskSecondaryFn, .maskControl])
     }
 
+    /// The modifiers alone are never a command. Match only macOS layout hotkeys.
+    static func isLayoutCommand(_ flags: CGEventFlags, keyCode: Int64) -> Bool {
+        guard isLayoutChord(flags), !flags.contains(.maskCommand) else { return false }
+        switch keyCode {
+        case 8, 3, 15, 123...126: return true  // C, F, R, arrows
+        default: return false
+        }
+    }
+
+    // Only the very same previously hit-tested point may reuse the parked window.
+    static func canRegrab(anchor: CGPoint?, local: CGPoint, elapsed: Double) -> Bool {
+        guard let anchor, elapsed >= 0, elapsed <= 0.25 else { return false }
+        return hypot(anchor.x - local.x, anchor.y - local.y) <= 2
+    }
+
     // A one-pixel intersection at the parking point isn't a usable window.
     static func reachable(_ frame: CGRect, on screens: [CGRect]) -> Bool {
         let bar = CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: min(32, frame.height)))

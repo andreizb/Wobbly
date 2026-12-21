@@ -80,7 +80,10 @@ final class WindowCapture {
 
     /// Captures the window with its native shadow, so the overlay's shadow is the real one and nothing
     /// changes when the real window takes over. Falls back to the bare window if it can't be located.
-    func capture(_ info: WindowInfo) async throws -> CapturedFrame {
+    private var bareWindow: (id: CGWindowID, size: CGSize, until: CFTimeInterval)?
+
+    func capture(_ info: WindowInfo, shadow: Bool = true) async throws -> CapturedFrame {
+        try Task.checkCancellation()
         var window = content?.windows.first { $0.windowID == info.id }
         if window == nil {
             window = await refreshContent()?.windows.first { $0.windowID == info.id }
@@ -92,15 +95,21 @@ final class WindowCapture {
         let windowPixels = CGSize(width: (info.frame.width * scale).rounded(), height: (info.frame.height * scale).rounded())
         let room = (Self.shadowRoom * scale).rounded()
 
-        let sample = try await SCScreenshotManager.captureSampleBuffer(
-            contentFilter: filter, configuration: configuration(width: windowPixels.width + 2 * room,
-                                                                height: windowPixels.height + 2 * room, shadow: true))
-        if let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
-           let (windowRect, shadow) = await Self.snapshotGeometry(pixelBuffer, size: windowPixels, scale: scale) {
-            return CapturedFrame(windowID: info.id, pixelBuffer: pixelBuffer, pointSize: info.frame.size,
-                                 windowRect: windowRect, shadow: shadow, capturedAt: CACurrentMediaTime())
+        let skipShadow = bareWindow.map { $0.id == info.id && $0.size == windowPixels && CACurrentMediaTime() < $0.until } ?? false
+        if shadow && !skipShadow {
+            let sample = try await SCScreenshotManager.captureSampleBuffer(
+                contentFilter: filter, configuration: configuration(width: windowPixels.width + 2 * room,
+                                                                    height: windowPixels.height + 2 * room, shadow: true))
+            try Task.checkCancellation()
+            if let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
+               let (windowRect, shadow) = await Self.snapshotGeometry(pixelBuffer, size: windowPixels, scale: scale) {
+                return CapturedFrame(windowID: info.id, pixelBuffer: pixelBuffer, pointSize: info.frame.size,
+                                     windowRect: windowRect, shadow: shadow, capturedAt: CACurrentMediaTime())
+            }
+            // Translucent windows otherwise pay for two screenshots on every grab.
+            bareWindow = (info.id, windowPixels, CACurrentMediaTime() + 2)
         }
-
+        try Task.checkCancellation()
         let bare = try await SCScreenshotManager.captureSampleBuffer(
             contentFilter: filter, configuration: configuration(width: windowPixels.width, height: windowPixels.height, shadow: false))
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(bare) else { throw CaptureError.emptySample }
@@ -195,7 +204,6 @@ final class LiveCapture {
         try stream.addStreamOutput(output, type: .screen,
                                    sampleHandlerQueue: DispatchQueue(label: "wobbly.live", qos: .userInitiated))
         startup = Task {
-            try? await Task.sleep(for: .milliseconds(90))
             guard !Task.isCancelled else { return false }
             do {
                 try await stream.startCapture()
