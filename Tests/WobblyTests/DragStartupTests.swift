@@ -21,8 +21,8 @@ final class DragStartupTests: XCTestCase {
         let grip = model.point(u: 0.5, v: 20.0 / 800)
         let bottom = model.point(u: 0.5, v: 1)
         XCTAssertGreaterThan(grip.x, 697)
-        XCTAssertGreaterThan(bottom.x, 670)
-        XCTAssertLessThan(bottom.x, 695)
+        XCTAssertEqual(bottom.x, 600, accuracy: 0.1)
+        XCTAssertGreaterThan(grip.x - bottom.x, 95)
         XCTAssertNil(drag.takeModel(at: 1.025))
     }
 
@@ -46,6 +46,19 @@ final class DragStartupTests: XCTestCase {
         drag.mouseDown = false
         drag.releasedAt = 1
         XCTAssertNil(drag.takeModel(at: 2))
+    }
+
+    func testBottomRetainsOriginalSpringTravel() {
+        let m = WobblyModel(size: SIMD2(1200, 800), origin: .zero)
+        m.grab(at: SIMD2(600, 20))
+        var peak: Float = 0
+        for i in 1...120 {
+            let origin = SIMD2<Float>(Float(i) * 7.5, 0)
+            m.moveGrab(to: origin + SIMD2(600, 20), origin: origin)
+            m.step(1 / 120)
+            peak = max(peak, abs(m.displacement(u: 0.5, v: 1).x))
+        }
+        XCTAssertEqual(peak, 153.92, accuracy: 1)
     }
 
     func testGripAcrossWindowAndRefreshRates() {

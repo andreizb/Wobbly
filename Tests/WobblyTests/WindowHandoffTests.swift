@@ -61,13 +61,16 @@ final class WindowHandoffTests: XCTestCase {
     private let screens = [CGRect(x: 0, y: 25, width: 1440, height: 875),
                            CGRect(x: -1920, y: -300, width: 1920, height: 1050)]
 
-    func testDelayedParkingCannotBeAnExternalMove() {
-        let rigid = CGRect(x: 120, y: 150, width: 900, height: 520)
-        let parked = CGRect(x: 1439, y: 899, width: 900, height: 520)
-        XCTAssertFalse(WindowHandoff.externalMove(from: rigid, to: parked, screens: screens))
-        XCTAssertFalse(WindowHandoff.externalMove(from: parked, to: parked.offsetBy(dx: -8, dy: -10), screens: screens))
-        XCTAssertFalse(WindowHandoff.externalMove(from: parked, to: nil, screens: screens))
-        XCTAssertTrue(WindowHandoff.externalMove(from: parked, to: rigid, screens: screens))
+    func testBackgroundCoversPendingMoveAcrossDisplays() {
+        let start = CGRect(x: -600, y: 80, width: 900, height: 600)
+        let next = start.offsetBy(dx: 92, dy: -45)
+        let area = WindowHandoff.cover(native: start, requested: next.origin)
+        XCTAssertTrue(area.contains(start))
+        XCTAssertTrue(area.contains(next))
+        XCTAssertFalse(WindowHandoff.externalMove(from: start, to: next, covered: area, elapsed: 0.016))
+        XCTAssertTrue(WindowHandoff.externalMove(from: start, to: next, covered: area, elapsed: 0.2))
+        XCTAssertTrue(WindowHandoff.externalMove(from: start, to: next.offsetBy(dx: 900, dy: 0), covered: area, elapsed: 0.01))
+        XCTAssertFalse(WindowHandoff.externalMove(from: start, to: nil, covered: area, elapsed: 1))
     }
 
     func testRecoverFromCornerGapAndDisconnectedDisplay() {

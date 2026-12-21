@@ -27,7 +27,7 @@ Choose a mode from the menu bar. Changes apply to the next drag.
 - **Live** requests up to 60 fps even on large displays. It can use more power and memory.
 - **Snapshot** (default) keeps the window content still while the mesh animates.
 
-Drags start with a screenshot. After 90 ms the app can start a video-only ScreenCaptureKit stream for that window. If no usable frame arrives, the screenshot stays visible. Apps may pause video while parked off screen. Resize and maximize effects use screenshots. The animation follows the cursor's display refresh rate independently of capture speed.
+Drags start with a screenshot. After 90 ms the app can start a video-only ScreenCaptureKit stream for that window. If no usable frame arrives, the screenshot stays visible. Resize and maximize effects use screenshots. The animation follows the cursor's display refresh rate independently of capture speed.
 
 ### Responsiveness
 
@@ -42,11 +42,11 @@ Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the CPU
 | Permission | Why |
 |---|---|
 | **Accessibility** | Handle mouse gestures, recognize Fn-Control layout shortcuts and move windows. No keystrokes are stored. |
-| **Screen Recording** | Capture the dragged window so it can be drawn deformed. Without it, windows move rigidly. |
+| **Screen Recording** | Capture the window and stream the area behind it during the effect. Without it, windows move rigidly. |
 
 ## How it works
 
-When a window is grabbed it is captured with ScreenCaptureKit, drawn on a deformed mesh by Metal in a transparent overlay, and the real window is moved off-screen through the Accessibility API. Once the animation settles, the real window is put back at its final position.
+During an effect, ScreenCaptureKit streams a cropped region of the display excluding Wobbly and the target window. This may include other apps, and macOS can show a recording indicator even with Snapshot window content. Frames stay in memory and are never saved or transmitted. Metal draws the live background and the warped window together. The original window remains on its display, then moves to the drop point. If the background is unavailable or the window moves beyond the captured area during startup, dragging continues without deformation.
 
 ## Building
 

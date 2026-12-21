@@ -24,13 +24,18 @@ enum WindowHandoff {
         }
     }
 
-    // Only the very same previously hit-tested point may reuse the parked window.
+    // Only the very same previously hit-tested point may reuse the native window.
     static func canRegrab(anchor: CGPoint?, local: CGPoint, elapsed: Double) -> Bool {
         guard let anchor, elapsed >= 0, elapsed <= 0.25 else { return false }
         return hypot(anchor.x - local.x, anchor.y - local.y) <= 2
     }
 
-    // A one-pixel intersection at the parking point isn't a usable window.
+    // Include a final outstanding AX move and the native shadow.
+    static func cover(native: CGRect, requested: CGPoint) -> CGRect {
+        native.union(CGRect(origin: requested, size: native.size)).insetBy(dx: -72, dy: -88).integral
+    }
+
+    // A one-pixel intersection isn't a usable window.
     static func reachable(_ frame: CGRect, on screens: [CGRect]) -> Bool {
         let bar = CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: min(32, frame.height)))
         return screens.contains {
@@ -47,13 +52,14 @@ enum WindowHandoff {
                        y: min(max(frame.minY, screen.minY), screen.maxY - min(40, screen.height)))
     }
 
-    static func externalMove(from parked: CGRect, to current: CGRect?, screens: [CGRect]) -> Bool {
-        guard let current, !reachable(parked, on: screens), reachable(current, on: screens) else { return false }
-        return hasMoved(from: parked, to: current)
+    static func externalMove(from native: CGRect, to current: CGRect?, covered: CGRect, elapsed: Double) -> Bool {
+        guard let current, hasMoved(from: native, to: current) else { return false }
+        // An outstanding rigid AX move can land just after the first composite.
+        return !covered.contains(current) || elapsed > 0.1
     }
 
-    static func hasMoved(from parked: CGRect, to current: CGRect?) -> Bool {
+    static func hasMoved(from native: CGRect, to current: CGRect?) -> Bool {
         guard let current else { return false }
-        return abs(parked.minX - current.minX) > 2 || abs(parked.minY - current.minY) > 2
+        return abs(native.minX - current.minX) > 2 || abs(native.minY - current.minY) > 2
     }
 }

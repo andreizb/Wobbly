@@ -92,6 +92,42 @@ final class MeshRenderer {
     }
     private var slots: [Slot] = []
     private var currentSlot: Slot?
+    private struct Plate {
+        let bounds: CGRect
+        let screen: CGRect
+        let lease: TextureLease
+        let texture: MTLTexture
+        let quad: [SIMD4<Float>]
+    }
+    private var plates: [Plate] = []
+
+    func clearBackdrop() { plates.removeAll() }
+
+    func setBackdrop(_ frames: [Backdrop], covering bounds: CGRect, screens: [CGRect]) -> Bool {
+        guard let textureCache else { return false }
+        var pending: [Plate] = []
+        for screen in screens {
+            let rect = bounds.intersection(screen)
+            guard !rect.isEmpty else { continue }
+            guard let frame = frames.first(where: { $0.screen == screen && $0.rect.contains(rect) }) else { return false }
+            guard let pixels = frame.pixels else { return false }
+            var cv: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, pixels, nil, .bgra8Unorm,
+                    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), 0, &cv) == kCVReturnSuccess,
+                  let cv, let texture = CVMetalTextureGetTexture(cv) else { return false }
+            func vertex(_ x: CGFloat, _ y: CGFloat) -> SIMD4<Float> {
+                SIMD4(Float(x), Float(y), Float((x - frame.rect.minX) / frame.rect.width),
+                      Float((y - frame.rect.minY) / frame.rect.height))
+            }
+            pending.append(Plate(bounds: rect, screen: screen, lease: TextureLease(texture: cv), texture: texture,
+                                 quad: [vertex(rect.minX, rect.minY), vertex(rect.maxX, rect.minY),
+                                        vertex(rect.minX, rect.maxY), vertex(rect.maxX, rect.maxY)]))
+        }
+        guard !pending.isEmpty else { return false }
+        plates = pending
+        return true
+    }
+
     var onPresented: (@Sendable (CFTimeInterval) -> Void)?
 
     init?() {
@@ -177,6 +213,7 @@ final class MeshRenderer {
             maxP = simd_max(maxP, SIMD2(v.x, v.y))
         }
         sceneBounds = CGRect(x: CGFloat(minP.x), y: CGFloat(minP.y), width: CGFloat(maxP.x - minP.x), height: CGFloat(maxP.y - minP.y))
+        for plate in plates { sceneBounds = sceneBounds.union(plate.bounds) }
         hasScene = texture != nil
     }
 
@@ -193,6 +230,7 @@ final class MeshRenderer {
     }
 
     func clearScene() {
+        clearBackdrop()
         hasScene = false
         sceneBounds = .null
         texture = nil
@@ -215,6 +253,19 @@ final class MeshRenderer {
                 uvOffset: uvOffset,
                 shadow: shadowOpacity)
             encoder.setRenderPipelineState(windowPipeline)
+            // The background and deformed window are submitted in one drawable.
+            if let plate = plates.first(where: { $0.screen == screenRect }) {
+                var base = Uniforms(origin: uniforms.origin, size: uniforms.size,
+                                    uvScale: SIMD2(repeating: 1), uvOffset: .zero, shadow: 1)
+                plate.quad.withUnsafeBytes { bytes in
+                    encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 0)
+                }
+                encoder.setVertexBytes(&base, length: MemoryLayout<Uniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&base, length: MemoryLayout<Uniforms>.stride, index: 1)
+                encoder.setFragmentTexture(plate.texture, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                commandBuffer.addCompletedHandler { [lease = plate.lease] _ in withExtendedLifetime(lease) {} }
+            }
             encoder.setVertexBuffer(slot.buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
