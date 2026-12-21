@@ -90,6 +90,11 @@ final class Settings {
         set { defaults.set(newValue.rawValue, forKey: "modifier") }
     }
 
+    var captureMode: CaptureMode {
+        get { CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .automatic }
+        set { defaults.set(newValue.rawValue, forKey: "captureMode") }
+    }
+
     var shadow: Bool {
         get { defaults.object(forKey: "shadow") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "shadow") }
@@ -141,6 +146,7 @@ final class Settings {
     }
 
     func resetToDefaults() {
+        captureMode = .automatic
         preset = .realistic
         tilesX = Self.defaultTilesX
         tilesY = Self.defaultTilesY

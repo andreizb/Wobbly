@@ -73,7 +73,11 @@ final class MeshRenderer {
     private var tiles = (x: 0, y: 0)
     private var textureCache: CVMetalTextureCache?
     private var texture: MTLTexture?
-    private var cvTexture: CVMetalTexture?
+    // Only the lifetime is shared with the GPU completion handler.
+    private struct TextureLease: @unchecked Sendable {
+        let texture: CVMetalTexture
+    }
+    private var cvTexture: TextureLease?
     private var uvScale = SIMD2<Float>(repeating: 1)
     private var uvOffset = SIMD2<Float>.zero
     private var shadowInsets = ShadowInsets()
@@ -136,7 +140,7 @@ final class MeshRenderer {
             nil, textureCache, pixelBuffer, nil, .bgra8Unorm,
             CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer), 0, &cvTexture)
         guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else { return false }
-        self.cvTexture = cvTexture
+        self.cvTexture = TextureLease(texture: cvTexture)
         self.texture = texture
         let bufferSize = SIMD2(Float(CVPixelBufferGetWidth(pixelBuffer)), Float(CVPixelBufferGetHeight(pixelBuffer)))
         uvScale = SIMD2(Float(frame.windowRect.width), Float(frame.windowRect.height)) / bufferSize
@@ -189,6 +193,8 @@ final class MeshRenderer {
             encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            // The stream may recycle this IOSurface as soon as the CV wrapper is released.
+            commandBuffer.addCompletedHandler { [cvTexture] _ in withExtendedLifetime(cvTexture) {} }
             encoder.setFragmentTexture(texture, index: 0)
             encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
         }

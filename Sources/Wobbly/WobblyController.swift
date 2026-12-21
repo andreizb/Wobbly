@@ -39,6 +39,7 @@ private final class DragSession {
     var makeEffect: ((CGSize) -> WindowDeformer)?
     var tiles: (x: Int, y: Int)?
     /// Shadow of the capture on screen: the native one, which depends on whether the window was active.
+    var live: LiveCapture?
     var shadow: ShadowInsets?
 
     init(window: WindowInfo, cursor: CGPoint) {
@@ -88,6 +89,7 @@ final class WobblyController: NSObject {
     private var pendingClick: PendingClick?
     private var resizeWatch: ResizeWatch?
     private var displayLink: CADisplayLink?
+    private weak var linkScreen: NSScreen?
     /// Polls the real window while it is being parked or put back (see `watchRealWindow`).
     private var watcher: DispatchSourceTimer?
     private var lastTick: CFTimeInterval = 0
@@ -103,6 +105,11 @@ final class WobblyController: NSObject {
         super.init()
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(suspendEffects), name: name, object: nil)
+        }
         windowObserver.onResize = { [weak self] element, pid in self?.windowResized(element, pid: pid) }
         windowObserver.onWindowCreated = { [weak self] in self?.refreshCaptureContent() }
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
@@ -148,6 +155,8 @@ final class WobblyController: NSObject {
 
     /// Ends any running animation and leaves the real window where it belongs.
     func cancelAll() {
+        precapture?.task.cancel()
+        precapture = nil
         pendingClick = nil
         resizeWatch = nil
         if let session { finishImmediately(session) }
@@ -191,11 +200,9 @@ final class WobblyController: NSObject {
         let local = CGPoint(x: point.x - info.frame.minX, y: point.y - info.frame.minY)
         guard local.y >= Self.resizeBorder, local.y <= 120,
               local.x >= Self.resizeBorder, info.frame.width - local.x >= Self.resizeBorder else { return false }
-        // Start capturing before asking the app about its title bar: the capture is what takes longest, and
-        // it doesn't depend on the answer. If the click turns out not to be on the title bar, it's discarded.
-        prefetch(info)
         guard AXBridge.titleBarHeight(info, at: point) != nil,
               let downEvent = event.copy() else { return false }
+        prefetch(info)
         pendingClick = PendingClick(window: info, point: point, downEvent: downEvent)
         return true
     }
@@ -224,6 +231,7 @@ final class WobblyController: NSObject {
     private func mouseUp(_ event: CGEvent) -> Bool {
         if let pending = pendingClick {
             pendingClick = nil
+            precapture = nil
             replayClick(down: pending.downEvent, up: event)
             return true
         }
@@ -239,6 +247,7 @@ final class WobblyController: NSObject {
         session.cursor = point
         session.origin = finalOrigin(for: session, cursor: point)
         session.phase = .settling
+        if session.live?.hasDeliveredFrame == false { session.live = nil }
         if let model = session.model {
             model.release(origin: SIMD2(session.origin))
         } else if let axWindow = session.axWindow {
@@ -268,8 +277,14 @@ final class WobblyController: NSObject {
 
     private func prefetch(_ info: WindowInfo) {
         if let precapture, precapture.windowID == info.id, CACurrentMediaTime() - precapture.startedAt < 1 { return }
+        precapture?.task.cancel()
         let task = Task { try? await capture.capture(info) }
-        precapture = (info.id, CACurrentMediaTime(), task)
+        let started = CACurrentMediaTime()
+        precapture = (info.id, started, task)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            if self?.precapture?.startedAt == started { self?.precapture = nil }
+        }
     }
 
     private func beginSession(_ info: WindowInfo, at point: CGPoint) {
@@ -282,6 +297,7 @@ final class WobblyController: NSObject {
             startCapture(for: session)
             return
         }
+        self.precapture = nil
         let task = precapture.task
         Task {
             if let frame = await task.value, frame.pointSize == info.frame.size {
@@ -444,8 +460,9 @@ final class WobblyController: NSObject {
         Task {
             for delay in [0.15, 0.25] {
                 try? await Task.sleep(for: .seconds(delay))
-                guard self.session === session, !session.isAborted,
-                      let frame = try? await capture.capture(session.window), self.session === session else { return }
+                guard self.session === session, !session.isAborted, session.live?.hasDeliveredFrame != true,
+                      let frame = try? await capture.capture(session.window), self.session === session,
+                      session.live?.hasDeliveredFrame != true else { return }
                 if session.deformer == nil {
                     attach(frame, to: session)
                     return
@@ -488,6 +505,7 @@ final class WobblyController: NSObject {
         if let make = session.makeEffect {
             deformer = make(frame.pointSize)
         } else {
+            session.live = capture.liveCapture(for: frame, mode: settings.captureMode)
             let model = WobblyModel(
                 size: SIMD2(Float(frame.pointSize.width), Float(frame.pointSize.height)),
                 origin: SIMD2(session.origin),
@@ -528,6 +546,12 @@ final class WobblyController: NSObject {
 
         switch session.phase {
         case .dragging, .settling:
+            if session.mouseDown, linkScreen?.cgFrame.contains(session.cursor) == false {
+                startDisplayLink(near: session.cursor)
+            }
+            if let frame = session.live?.take(), renderer.setFrame(frame) {
+                session.shadow = frame.shadow
+            }
             deformer.step(Float(dt))
             if case .settling = session.phase, deformer.isSettled {
                 deformer.snapToRest()
@@ -574,6 +598,7 @@ final class WobblyController: NSObject {
 
     private func beginRestore(_ session: DragSession) {
         session.hideCountdown = nil
+        session.live = nil
         session.phase = .restoring(deadline: CACurrentMediaTime() + 0.5)
         let target = session.origin
         if let axWindow = session.axWindow {
@@ -674,6 +699,7 @@ final class WobblyController: NSObject {
     }
 
     private func clearOverlays() {
+        session?.live = nil
         watcher?.cancel()
         watcher = nil
         renderer.clearScene()
@@ -685,10 +711,13 @@ final class WobblyController: NSObject {
     }
 
     private func startDisplayLink(near point: CGPoint) {
-        guard displayLink == nil else { return }
-        let screen = NSScreen.containing(cgPoint: point) ?? NSScreen.screens.first
-        guard let link = screen?.displayLink(target: self, selector: #selector(tick(_:))) else { return }
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        guard let screen = NSScreen.containing(cgPoint: point) ?? NSScreen.screens.first,
+              screen !== linkScreen else { return }
+        let link = screen.displayLink(target: self, selector: #selector(tick(_:)))
+        displayLink?.invalidate()
+        linkScreen = screen
+        let fps = Float(screen.maximumFramesPerSecond > 0 ? screen.maximumFramesPerSecond : 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
         link.add(to: .main, forMode: .common)
         displayLink = link
         lastTick = 0
@@ -697,6 +726,11 @@ final class WobblyController: NSObject {
     private func stopDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
+        linkScreen = nil
+    }
+
+    @objc private func suspendEffects() {
+        cancelAll()
     }
 
     @objc private func screensChanged() {

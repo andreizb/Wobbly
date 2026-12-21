@@ -2,7 +2,7 @@
 
 Compiz-style wobbly windows for macOS. Drag a window and it wobbles like jelly, then settles where you drop it. Optional effects also play when a window is maximized or resized.
 
-Wobbly is a menu bar app with no private APIs and no dependencies.
+This fork adds live window content during drags and leaves toolbar customization to the app. It has no third-party package dependencies. Like upstream, it uses the private Accessibility function `_AXUIElementGetWindow` to match window IDs.
 
 https://github.com/user-attachments/assets/40bc5530-d253-4d47-bc57-3eccdac83d70
 
@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/40bc5530-d253-4d47-bc57-3eccdac83d70
 
 Requires macOS 14 or later, on Apple Silicon or Intel.
 
-Download the DMG from Releases and drag Wobbly to `/Applications`. The app is not notarized, so the first time you open it macOS will block it: go to **System Settings → Privacy & Security** and click **Open Anyway**.
+Build this fork from source using the instructions below. Upstream releases do not include these changes.
 
 ## Usage
 
@@ -18,6 +18,16 @@ Download the DMG from Releases and drag Wobbly to `/Applications`. The app is no
 - **Hold the shortcut** (⌃⌘ by default) and drag a window from anywhere.
 
 The menu bar icon lets you pick a preset (Subtle, Realistic, Exaggerated, Extreme), fine-tune friction, spring, speedup, mass and mesh density, and toggle the shadow and the maximize and resize effects.
+
+### Window Content
+
+Choose a mode from the menu bar. Changes apply to the next drag.
+
+- **Automatic** (default) requests up to 60 fps for buffers up to 4 megapixels and 30 fps up to 12 megapixels, including shadow padding. Larger captures, Low Power Mode and serious or critical thermal pressure use a snapshot.
+- **Live** requests up to 60 fps even on large displays. It can use more power and memory.
+- **Snapshot** keeps the window content still while the mesh animates.
+
+Drags start with a screenshot. After 90 ms the app can start a video-only ScreenCaptureKit stream for that window. If no usable frame arrives, the screenshot stays visible. Apps may pause video while parked off screen. Resize and maximize effects use screenshots. The animation follows the cursor's display refresh rate independently of capture speed.
 
 ## Permissions
 
@@ -36,7 +46,7 @@ Requires macOS 14 or later and Xcode 26 or later.
 
 ```sh
 swift build                # build
-swift test                 # run the physics tests
+swift test                 # run the physics and capture tests
 scripts/build-app.sh       # package and sign build/Wobbly.app
 ```
 

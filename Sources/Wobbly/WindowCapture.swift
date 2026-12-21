@@ -2,6 +2,7 @@
 // Copyright (C) 2026 José Gurruchaga
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import WobblyCore
 import CoreMedia
 import CoreVideo
 import QuartzCore
@@ -108,6 +109,28 @@ final class WindowCapture {
                              capturedAt: CACurrentMediaTime())
     }
 
+    func liveCapture(for frame: CapturedFrame, mode: CaptureMode) -> LiveCapture? {
+        let width = CVPixelBufferGetWidth(frame.pixelBuffer)
+        let height = CVPixelBufferGetHeight(frame.pixelBuffer)
+        let system = ProcessInfo.processInfo
+        guard let fps = mode.framesPerSecond(pixels: width * height, lowPower: system.isLowPowerModeEnabled,
+                                             hot: system.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue),
+              let window = content?.windows.first(where: { $0.windowID == frame.windowID }) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = CGFloat(filter.pointPixelScale)
+        let pixels = CGSize(width: (frame.pointSize.width * scale).rounded(),
+                            height: (frame.pointSize.height * scale).rounded())
+        guard abs(pixels.width - frame.windowRect.width) <= 2,
+              abs(pixels.height - frame.windowRect.height) <= 2 else { return nil }
+        let shadow = width > Int(pixels.width) || height > Int(pixels.height)
+        let config = configuration(width: CGFloat(width), height: CGFloat(height), shadow: shadow)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
+        config.queueDepth = 4
+        config.capturesAudio = false
+        let output = LiveOutput(id: frame.windowID, size: frame.pointSize, pixels: pixels, scale: scale, shadow: shadow)
+        return try? LiveCapture(filter: filter, config: config, output: output)
+    }
+
     private func configuration(width: CGFloat, height: CGFloat, shadow: Bool) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = max(1, Int(width))
@@ -125,8 +148,9 @@ final class WindowCapture {
     /// Finds the window inside a capture that includes its shadow: the opaque run across the middle row and
     /// column, which must match the window size. The shadow is the non-transparent part around it.
     /// Returns nil for windows that aren't opaque there (translucent terminals, HUDs…).
-    private static func locateWindow(in buffer: CVPixelBuffer, size: CGSize, scale: CGFloat) -> (CGRect, ShadowInsets)? {
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+    nonisolated static func locateWindow(in buffer: CVPixelBuffer, size: CGSize, scale: CGFloat) -> (CGRect, ShadowInsets)? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA, scale > 0,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return nil }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
@@ -148,5 +172,85 @@ final class WindowCapture {
         let shadow = ShadowInsets(left: CGFloat(left - shadowLeft) / scale, top: CGFloat(top - shadowTop) / scale,
                                   right: CGFloat(shadowRight - right) / scale, bottom: CGFloat(shadowBottom - bottom) / scale)
         return (CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1), shadow)
+    }
+}
+
+@MainActor
+final class LiveCapture {
+    private let stream: SCStream
+    private let startup: Task<Bool, Never>
+    private let output: LiveOutput
+    private(set) var hasDeliveredFrame = false
+
+    fileprivate init(filter: SCContentFilter, config: SCStreamConfiguration, output: LiveOutput) throws {
+        self.output = output
+        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        self.stream = stream
+        try stream.addStreamOutput(output, type: .screen,
+                                   sampleHandlerQueue: DispatchQueue(label: "wobbly.live", qos: .userInitiated))
+        startup = Task {
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled else { return false }
+            do {
+                try await stream.startCapture()
+                return true
+            } catch {
+                return false // The initial snapshot remains usable.
+            }
+        }
+    }
+
+    func take() -> CapturedFrame? {
+        guard let frame = output.frames.take() else { return nil }
+        hasDeliveredFrame = true
+        return frame
+    }
+
+    deinit {
+        // A short drag can end before ScreenCaptureKit finishes starting.
+        startup.cancel()
+        Task { [startup, stream] in
+            if await startup.value { try? await stream.stopCapture() }
+        }
+    }
+}
+
+private final class LiveOutput: NSObject, SCStreamOutput {
+    let frames = LatestFrame<CapturedFrame>()
+    let id: CGWindowID
+    let size: CGSize
+    let pixels: CGSize
+    let scale: CGFloat
+    let shadow: Bool
+
+    init(id: CGWindowID, size: CGSize, pixels: CGSize, scale: CGFloat, shadow: Bool) {
+        self.id = id
+        self.size = size
+        self.pixels = pixels
+        self.scale = scale
+        self.shadow = shadow
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sample.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let buffer = sample.imageBuffer,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return }
+
+        let rect: CGRect
+        let insets: ShadowInsets
+        if shadow {
+            guard let geometry = WindowCapture.locateWindow(in: buffer, size: pixels, scale: scale) else { return }
+            (rect, insets) = geometry
+        } else {
+            guard CVPixelBufferGetWidth(buffer) == Int(pixels.width),
+                  CVPixelBufferGetHeight(buffer) == Int(pixels.height) else { return }
+            rect = CGRect(origin: .zero, size: pixels)
+            insets = ShadowInsets()
+        }
+        frames.publish(CapturedFrame(windowID: id, pixelBuffer: buffer, pointSize: size,
+                                     windowRect: rect, shadow: insets, capturedAt: CACurrentMediaTime()))
     }
 }

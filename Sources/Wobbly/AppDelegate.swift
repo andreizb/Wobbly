@@ -113,6 +113,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modifierItem.submenu = modifierMenu
         menu.addItem(modifierItem)
 
+        let captureMenu = NSMenu()
+        for mode in CaptureMode.allCases {
+            let item = NSMenuItem(title: mode.rawValue.capitalized, action: #selector(selectCaptureMode(_:)), keyEquivalent: "")
+            item.representedObject = mode.rawValue
+            item.target = self
+            item.state = settings.captureMode == mode ? .on : .off
+            captureMenu.addItem(item)
+        }
+        let captureItem = NSMenuItem(title: "Window Content: \(settings.captureMode.rawValue.capitalized)", action: nil, keyEquivalent: "")
+        captureItem.submenu = captureMenu
+        menu.addItem(captureItem)
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "Compiz Effect"))
 
@@ -215,6 +227,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleTitleBarDrag() {
         settings.titleBarDrag.toggle()
+    }
+
+    @objc private func selectCaptureMode(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let mode = CaptureMode(rawValue: raw) {
+            settings.captureMode = mode
+        }
     }
 
     @objc private func toggleShadow() {

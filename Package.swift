@@ -10,6 +10,7 @@ let package = Package(
     targets: [
         .target(name: "WobblyCore"),
         .executableTarget(name: "Wobbly", dependencies: ["WobblyCore"]),
+        .testTarget(name: "WobblyTests", dependencies: ["Wobbly"]),
         .testTarget(name: "WobblyCoreTests", dependencies: ["WobblyCore"]),
     ]
 )
