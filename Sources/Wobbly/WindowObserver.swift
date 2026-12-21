@@ -9,6 +9,7 @@ import AppKit
 /// Only the frontmost app is observed: it's the only one that can be maximized with a click or shortcut.
 @MainActor
 final class WindowObserver {
+    var onMove: ((AXUIElement, pid_t) -> Void)?
     var onResize: ((AXUIElement, pid_t) -> Void)?
     var onWindowCreated: (() -> Void)?
 
@@ -37,6 +38,7 @@ final class WindowObserver {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
         AXObserverAddNotification(observer, app, kAXWindowCreatedNotification as CFString, refcon)
+        AXObserverAddNotification(observer, app, kAXWindowMovedNotification as CFString, refcon)
         AXObserverAddNotification(observer, app, kAXWindowResizedNotification as CFString, refcon)
 
         // Besides the app-level notification, register each window too: not every app sends the former.
@@ -44,6 +46,7 @@ final class WindowObserver {
         if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
            let windows = value as? [AXUIElement] {
             for window in windows {
+                AXObserverAddNotification(observer, window, kAXMovedNotification as CFString, refcon)
                 AXObserverAddNotification(observer, window, kAXResizedNotification as CFString, refcon)
             }
         }
@@ -64,12 +67,17 @@ final class WindowObserver {
     fileprivate func handle(_ element: AXUIElement, notification: String) {
         if notification == kAXWindowCreatedNotification as String {
             if let observer {
+                AXObserverAddNotification(observer, element, kAXMovedNotification as CFString, Unmanaged.passUnretained(self).toOpaque())
                 AXObserverAddNotification(observer, element, kAXResizedNotification as CFString, Unmanaged.passUnretained(self).toOpaque())
             }
             onWindowCreated?()
             return
         }
-        onResize?(element, observedPID)
+        if notification == kAXMovedNotification as String || notification == kAXWindowMovedNotification as String {
+            onMove?(element, observedPID)
+        } else {
+            onResize?(element, observedPID)
+        }
     }
 }
 

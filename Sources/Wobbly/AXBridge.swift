@@ -66,11 +66,11 @@ enum AXBridge {
         kAXWindowRole as String, kAXToolbarRole as String, kAXGroupRole as String, kAXStaticTextRole as String,
     ]
 
-    /// If `point` falls on a draggable area of the title bar (not a button, tab or field), returns the
-    /// height of that bar. It is inferred from the close button, which macOS centers vertically in it;
+    /// Return the hit-tested window so the drag can reuse it after checking the CGWindowID.
+    /// The bar height is inferred from the close button, which macOS centers vertically in it;
     /// windows without a close button (games, borderless windows) are skipped.
     /// Called from the event tap, so it uses a short timeout.
-    static func titleBarHeight(_ info: WindowInfo, at point: CGPoint) -> CGFloat? {
+    static func titleBarWindow(_ info: WindowInfo, at point: CGPoint) -> AXUIElement? {
         guard let hit = hitTest(info.pid, at: point, timeout: 0.1).map({ limit($0, 0.1) }),
               let window = draggableWindow(from: hit),
               let close = element(window, kAXCloseButtonAttribute).map({ limit($0, 0.1) }),
@@ -80,7 +80,7 @@ enum AXBridge {
         let height = 2 * (closeFrame.midY - info.frame.minY)
         guard height >= 20, height <= 120, point.y - info.frame.minY <= height else { return nil }
         guard !hasFocusedSheet(window, pid: info.pid) else { return nil }
-        return height
+        return window
     }
 
     /// During Customize Toolbar, Safari still hit-tests parts of the toolbar as draggable
@@ -107,10 +107,22 @@ enum AXBridge {
     private static func draggableWindow(from hit: AXUIElement) -> AXUIElement? {
         var current = hit
         for _ in 0..<8 {
-            guard let role = role(of: current), draggableRoles.contains(role) else { return nil }
-            if role == kAXWindowRole as String { return current }
-            guard let parent = element(current, kAXParentAttribute) else { return nil }
-            current = limit(parent, 0.1)
+            // Fetch both in a single round trip per ancestor on the mouse-down path.
+            var result: CFArray?
+            let keys = [kAXRoleAttribute, kAXParentAttribute] as CFArray
+            if AXUIElementCopyMultipleAttributeValues(current, keys, [], &result) == .success,
+               let values = result as? [AnyObject], values.count == 2, let role = values[0] as? String {
+                guard draggableRoles.contains(role) else { return nil }
+                if role == kAXWindowRole as String { return current }
+                guard CFGetTypeID(values[1]) == AXUIElementGetTypeID() else { return nil }
+                current = limit(values[1] as! AXUIElement, 0.1)
+            } else {
+                // Some non-AppKit apps only implement individual attribute requests.
+                guard let role = role(of: current), draggableRoles.contains(role) else { return nil }
+                if role == kAXWindowRole as String { return current }
+                guard let parent = element(current, kAXParentAttribute) else { return nil }
+                current = limit(parent, 0.1)
+            }
         }
         return nil
     }
