@@ -7,6 +7,19 @@ import XCTest
 @testable import WobblyCore
 
 final class WobblyModelTests: XCTestCase {
+    func testShortcutEasingReducesDeformationWithoutMovingWindow() {
+        let origin = SIMD2<Float>(100, 40)
+        let model = WobblyModel(size: SIMD2(800, 600), origin: .zero, settings: .realistic)
+        model.grab(at: .zero)
+        model.moveGrab(to: origin, origin: origin)
+        let before = model.maxDisplacement
+        XCTAssertGreaterThan(before, 0)
+        model.easeTowardRest(0.035)
+        XCTAssertEqual(model.origin, origin)
+        XCTAssertGreaterThan(model.maxDisplacement, 0)
+        XCTAssertLessThan(model.maxDisplacement, before * 0.5)
+    }
+
     private let frame: Float = 1.0 / 120.0
     private let presets: [WobblySettings] = [.subtle, .realistic, .exaggerated, .extreme]
 

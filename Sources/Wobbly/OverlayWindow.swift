@@ -52,6 +52,11 @@ final class OverlayWindow: NSObject, MTKViewDelegate {
 
     var displayLinkWindow: NSWindow { window }
 
+    /// Prepare the first drawable before a user gesture, without ordering the window on screen.
+    func warmUp() {
+        view.draw()
+    }
+
     func show() {
         window.orderFrontRegardless()
     }

@@ -96,7 +96,7 @@ final class WindowCapture {
             contentFilter: filter, configuration: configuration(width: windowPixels.width + 2 * room,
                                                                 height: windowPixels.height + 2 * room, shadow: true))
         if let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
-           let (windowRect, shadow) = Self.locateWindow(in: pixelBuffer, size: windowPixels, scale: scale) {
+           let (windowRect, shadow) = await Self.snapshotGeometry(pixelBuffer, size: windowPixels, scale: scale) {
             return CapturedFrame(windowID: info.id, pixelBuffer: pixelBuffer, pointSize: info.frame.size,
                                  windowRect: windowRect, shadow: shadow, capturedAt: CACurrentMediaTime())
         }
@@ -143,6 +143,12 @@ final class WindowCapture {
         config.scalesToFit = false
         config.captureResolution = .best
         return config
+    }
+
+    /// Locking a GPU-backed surface can wait for the GPU. Keep that wait off the event tap.
+    private nonisolated static func snapshotGeometry(_ buffer: CVPixelBuffer, size: CGSize, scale: CGFloat) async
+        -> (CGRect, ShadowInsets)? {
+        locateWindow(in: buffer, size: size, scale: scale)
     }
 
     /// Finds the window inside a capture that includes its shadow: the opaque run across the middle row and

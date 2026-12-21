@@ -28,4 +28,30 @@ final class WindowHandoffTests: XCTestCase {
         XCTAssertFalse(WindowHandoff.hasMoved(from: parked, to: parked.offsetBy(dx: -2, dy: 1)))
         XCTAssertFalse(WindowHandoff.hasMoved(from: parked, to: nil))
     }
+
+    private let screens = [CGRect(x: 0, y: 25, width: 1440, height: 875),
+                           CGRect(x: -1920, y: -300, width: 1920, height: 1050)]
+
+    func testDelayedParkingCannotBeAnExternalMove() {
+        let rigid = CGRect(x: 120, y: 150, width: 900, height: 520)
+        let parked = CGRect(x: 1439, y: 899, width: 900, height: 520)
+        XCTAssertFalse(WindowHandoff.externalMove(from: rigid, to: parked, screens: screens))
+        XCTAssertFalse(WindowHandoff.externalMove(from: parked, to: parked.offsetBy(dx: -8, dy: -10), screens: screens))
+        XCTAssertFalse(WindowHandoff.externalMove(from: parked, to: nil, screens: screens))
+        XCTAssertTrue(WindowHandoff.externalMove(from: parked, to: rigid, screens: screens))
+    }
+
+    func testRecoverFromCornerGapAndDisconnectedDisplay() {
+        for origin in [CGPoint(x: 1439, y: 899), CGPoint(x: -1000, y: 790), CGPoint(x: 4800, y: -1400)] {
+            var frame = CGRect(origin: origin, size: CGSize(width: 920, height: 600))
+            XCTAssertFalse(WindowHandoff.reachable(frame, on: screens))
+            frame.origin = WindowHandoff.safeOrigin(frame, cursor: CGPoint(x: 600, y: 400), screens: screens)
+            XCTAssertTrue(WindowHandoff.reachable(frame, on: screens))
+        }
+    }
+
+    func testKeepReachableWindowOnNegativeCoordinateDisplay() {
+        let frame = CGRect(x: -1230, y: -120, width: 940, height: 600)
+        XCTAssertEqual(WindowHandoff.safeOrigin(frame, cursor: .zero, screens: screens), frame.origin)
+    }
 }

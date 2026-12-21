@@ -35,6 +35,7 @@ private final class DragSession {
     var hidden = false
     var parkedFrame: CGRect?
     var needsActivationCapture = false
+    var preparingHandoff = false
     /// The overlay draws the shadow: only while the real window, with its native one, is parked.
     var overlayShadow = false
     /// Mouse-less effects (maximize, resize): they create their deformer once the capture arrives.
@@ -90,6 +91,7 @@ final class WobblyController: NSObject {
     private var overlays: [OverlayWindow] = []
     private var session: DragSession?
     private var pendingClick: PendingClick?
+    private var recovery: [CGWindowID: Task<Void, Never>] = [:]
     private var drainDrag = false
     private var resizeWatch: ResizeWatch?
     private var displayLink: CADisplayLink?
@@ -165,6 +167,8 @@ final class WobblyController: NSObject {
                     cancelAll()
                 }
             } else {
+                session?.preparingHandoff = event.flags.contains(.maskSecondaryFn) ||
+                    (event.flags.intersection(DragModifier.relevantFlags) == .maskControl && !settings.modifier.matches(event.flags))
                 flagsChanged(event.flags)
             }
             return false
@@ -274,7 +278,7 @@ final class WobblyController: NSObject {
             model.release(origin: SIMD2(session.origin))
         } else if let axWindow = session.axWindow {
             mover.move(axWindow, to: session.origin)
-            self.session = nil
+            tearDown()
         }
         // If AX hasn't answered yet, `axResolved` will place the window when it does.
         return true
@@ -312,6 +316,7 @@ final class WobblyController: NSObject {
     private func beginSession(_ info: WindowInfo, at point: CGPoint, candidate: AXUIElement? = nil) {
         if let previous = self.session { finishImmediately(previous, wait: false) }
         let session = DragSession(window: info, cursor: point)
+        recovery.removeValue(forKey: info.id)?.cancel()
         self.session = session
         session.needsActivationCapture = NSWorkspace.shared.frontmostApplication?.processIdentifier != info.pid
         resolveAXWindow(for: session, hitPoint: point, candidate: candidate)
@@ -337,7 +342,8 @@ final class WobblyController: NSObject {
         if let screen = NSScreen.containing(cgPoint: cursor) {
             origin.y = max(origin.y, screen.cgFrame.minY + screen.menuBarHeight)
         }
-        return origin
+        return WindowHandoff.safeOrigin(CGRect(origin: origin, size: session.window.frame.size),
+                                        cursor: cursor, screens: NSScreen.screens.map(\.cgVisibleFrame))
     }
 
     // MARK: - Maximize and resize effects
@@ -389,7 +395,8 @@ final class WobblyController: NSObject {
         case .dragging, .settling: break
         default: return
         }
-        guard WindowHandoff.hasMoved(from: parked, to: WindowLocator.frame(of: session.window.id)) else { return }
+        guard WindowHandoff.externalMove(from: parked, to: WindowLocator.frame(of: session.window.id),
+                                         screens: NSScreen.screens.map(\.cgVisibleFrame)) else { return }
         drainDrag = session.mouseDown
         tearDown()
     }
@@ -456,6 +463,7 @@ final class WobblyController: NSObject {
         session.axResolved = true
         session.makeEffect = make
         session.tiles = tiles
+        recovery.removeValue(forKey: info.id)?.cancel()
         self.session = session
         startCapture(for: session)
     }
@@ -490,7 +498,7 @@ final class WobblyController: NSObject {
         }
         if session.deformer == nil {
             mover.move(axWindow, to: session.origin)
-            if !session.mouseDown { self.session = nil }
+            if !session.mouseDown { self.tearDown() }
         }
         if self.session === session, session.needsActivationCapture { recaptureAfterRaise(session) }
     }
@@ -535,7 +543,7 @@ final class WobblyController: NSObject {
     }
 
     private func attach(_ frame: CapturedFrame, to session: DragSession) {
-        guard self.session === session, session.deformer == nil else { return }
+        guard self.session === session, session.deformer == nil, !session.hidden else { return }
         if session.makeEffect == nil {
             guard case .dragging = session.phase else { return }
         }
@@ -556,7 +564,7 @@ final class WobblyController: NSObject {
             deformer = model
         }
         session.deformer = deformer
-        session.hideCountdown = 2
+        session.hideCountdown = 1
 
         // The real window stays underneath with its native shadow until it is parked.
         renderer.shadowOpacity = 0
@@ -570,6 +578,7 @@ final class WobblyController: NSObject {
     private func prepareOverlays() {
         guard overlays.isEmpty else { return }
         overlays = NSScreen.screens.map { OverlayWindow(screen: $0, renderer: renderer) }
+        overlays.first?.warmUp()
     }
 
     private func updateScene(_ session: DragSession, _ deformer: WindowDeformer) {
@@ -598,6 +607,7 @@ final class WobblyController: NSObject {
                 session.shadow = frame.shadow
             }
             deformer.step(Float(dt))
+            if session.preparingHandoff { session.model?.easeTowardRest(Float(dt)) }
             if case .settling = session.phase, deformer.isSettled {
                 deformer.snapToRest()
                 beginRestore(session)
@@ -634,11 +644,26 @@ final class WobblyController: NSObject {
         session.hideCountdown = nil
         session.hidden = true
         let parking = parkingPoint()
-        let before = WindowLocator.frame(of: session.window.id)
+        let screens = NSScreen.screens.map(\.cgVisibleFrame)
         AXBridge.queue(for: axWindow).async { AXBridge.setPosition(axWindow, parking) }
-        watchRealWindow(session, timeout: 0.25, until: { Self.offset($0, from: before) > 2 }) { [weak self] in
-            session.parkedFrame = WindowLocator.frame(of: session.window.id)
-            self?.setOverlayShadow(true, session)
+        // A queued rigid move can arrive before the park. Accept only an inaccessible title bar.
+        watchRealWindow(session, timeout: 0.25, until: { frame in
+            guard let frame, !WindowHandoff.reachable(frame, on: screens) else { return false }
+            session.parkedFrame = frame
+            return true
+        }) { [weak self] in
+            guard let self else { return }
+            if session.parkedFrame == nil {
+                // The app refused or delayed parking. Resume a normal drag instead of leaving two windows.
+                session.live = nil
+                session.deformer = nil
+                self.clearOverlays()
+                let target = self.safeTarget(session)
+                AXBridge.queue(for: axWindow).async { AXBridge.setPosition(axWindow, target) }
+                if !session.mouseDown { self.tearDown() }
+                return
+            }
+            self.setOverlayShadow(true, session)
         }
     }
 
@@ -646,7 +671,7 @@ final class WobblyController: NSObject {
         session.hideCountdown = nil
         session.live = nil
         session.phase = .restoring(deadline: CACurrentMediaTime() + 0.5)
-        let target = session.origin
+        let target = safeTarget(session)
         if let axWindow = session.axWindow {
             AXBridge.queue(for: axWindow).async { AXBridge.setPosition(axWindow, target) }
         }
@@ -669,14 +694,14 @@ final class WobblyController: NSObject {
 
     /// The real window moves 1-2 frames after the AX call returns (whenever its app commits), so neither waiting
     /// for the call nor checking once per frame catches the frame WindowServer shows the move in: one shadow
-    /// would be missing, or both drawn, for a frame or two. Polling every millisecond while it happens, and
+    /// would be missing, or both drawn, for a frame or two. Polling every few milliseconds while it happens, and
     /// switching shadows right away, gets the overlay's change into that same frame.
     private func watchRealWindow(_ session: DragSession, timeout: CFTimeInterval, until arrived: @escaping (CGRect?) -> Bool,
                                  then action: @escaping () -> Void) {
         watcher?.cancel()
         let start = CACurrentMediaTime()
-        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(1), leeway: .nanoseconds(0))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.session === session else {
@@ -694,7 +719,7 @@ final class WobblyController: NSObject {
     }
 
     private static func offset(_ frame: CGRect?, from reference: CGRect?) -> CGFloat {
-        guard let frame, let reference else { return 0 }
+        guard let frame, let reference else { return .infinity }
         return max(abs(frame.minX - reference.minX), abs(frame.minY - reference.minY))
     }
 
@@ -715,9 +740,10 @@ final class WobblyController: NSObject {
 
     private func abort(_ session: DragSession) {
         if session.hidden, let axWindow = session.axWindow {
-            let target = session.origin
+            let target = safeTarget(session)
             AXBridge.queue(for: axWindow).async { AXBridge.setPosition(axWindow, target) }
         }
+        checkRecovery(session)
         session.phase = .aborted
         session.deformer = nil
         clearOverlays()
@@ -728,7 +754,7 @@ final class WobblyController: NSObject {
     /// Grabbing another window doesn't need it, and waiting there would freeze the event tap.
     private func finishImmediately(_ session: DragSession, wait: Bool = true) {
         if let axWindow = session.axWindow, !session.isAborted, session.deformer != nil || session.mouseDown {
-            let target = session.origin
+            let target = safeTarget(session)
             let queue = AXBridge.queue(for: axWindow)
             if wait {
                 queue.sync { AXBridge.setPosition(axWindow, target) }
@@ -739,7 +765,39 @@ final class WobblyController: NSObject {
         tearDown()
     }
 
+    private func safeTarget(_ session: DragSession) -> CGPoint {
+        WindowHandoff.safeOrigin(CGRect(origin: session.origin, size: session.window.frame.size),
+                                 cursor: session.cursor, screens: NSScreen.screens.map(\.cgVisibleFrame))
+    }
+
+    /// AX accepts a request before WindowServer shows its result. Check after the overlay
+    /// is gone, including cancellation and restore timeouts. Never undo a visible move.
+    private func checkRecovery(_ session: DragSession) {
+        guard session.hidden, let ax = session.axWindow else { return }
+        let id = session.window.id
+        let target = safeTarget(session)
+        let size = session.window.frame.size
+        recovery[id]?.cancel()
+        recovery[id] = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.recovery[id] = nil } }
+            for delay in [100, 250, 600] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, self.session?.window.id != id else { return }
+                guard let frame = WindowLocator.frame(of: id) else { continue }
+                let screens = NSScreen.screens.map(\.cgVisibleFrame)
+                guard !WindowHandoff.reachable(frame, on: screens) else { return }
+                let point = WindowHandoff.safeOrigin(CGRect(origin: target, size: size), cursor: target, screens: screens)
+                AXBridge.queue(for: ax).async {
+                    guard AXBridge.windowID(of: ax) == id, let current = AXBridge.frame(of: ax),
+                          !WindowHandoff.reachable(current, on: screens) else { return }
+                    AXBridge.setPosition(ax, point)
+                }
+            }
+        }
+    }
+
     private func tearDown() {
+        if let session { checkRecovery(session) }
         clearOverlays()
         session = nil
     }

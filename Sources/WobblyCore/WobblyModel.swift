@@ -244,6 +244,17 @@ public final class WobblyModel: WindowDeformer {
         return positions.indices.allSatisfy { simd_length(positions[$0] - restPosition($0)) < 0.5 }
     }
 
+    /// Relax toward the rigid frame while a native window shortcut is forming.
+    /// Use elapsed time so a 120 Hz screen has the same response as a 60 Hz one.
+    public func easeTowardRest(_ dt: Float) {
+        let remaining = exp(-max(0, dt) / 0.035)
+        for i in positions.indices {
+            let rest = restPosition(i)
+            positions[i] = rest + (positions[i] - rest) * remaining
+            velocities[i] *= remaining
+        }
+    }
+
     public func snapToRest() {
         for i in positions.indices {
             positions[i] = restPosition(i)
