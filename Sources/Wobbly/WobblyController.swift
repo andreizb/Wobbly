@@ -7,7 +7,7 @@ import AppKit
 import WobblyCore
 
 @MainActor
-private final class DragSession {
+final class DragSession {
     enum Phase {
         /// The mouse is holding the window.
         case dragging
@@ -30,12 +30,15 @@ private final class DragSession {
     var cursor: CGPoint
     /// Top-left corner of the rigid frame (where the window would be without deformation).
     var origin: CGPoint
+    // Advance the spring immediately, even when the first texture is still in flight.
+    var pendingModel: WobblyModel?
+    var lastMotionTime: CFTimeInterval?
+    var releaseTimeout: Task<Void, Never>?
     var deformer: WindowDeformer?
-    var hideCountdown: Int?
+    var framePresented = false
     var hidden = false
     var parkedFrame: CGRect?
     var needsActivationCapture = false
-    var easeUntil: CFTimeInterval = 0
     var validatedAnchor: CGPoint?
     var releasedAt: CFTimeInterval = 0
     var firstMotion: CFTimeInterval?
@@ -56,6 +59,27 @@ private final class DragSession {
         origin = window.frame.origin
         grabLocal = CGPoint(x: cursor.x - origin.x, y: cursor.y - origin.y)
     }
+
+    func trackMotion(to point: CGPoint, at time: CFTimeInterval) {
+        let newOrigin = CGPoint(x: point.x - grabLocal.x, y: point.y - grabLocal.y)
+        if let pendingModel, let previous = lastMotionTime {
+            pendingModel.step(Float(max(0, time - previous)))
+        }
+        lastMotionTime = time
+        cursor = point
+        origin = newOrigin
+        (model ?? pendingModel)?.moveGrab(to: SIMD2(point), origin: SIMD2(origin))
+    }
+
+    func takeModel(at time: CFTimeInterval) -> WobblyModel? {
+        guard let model = pendingModel, mouseDown || time - releasedAt <= Self.flickGrace else { return nil }
+        pendingModel = nil
+        releaseTimeout?.cancel()
+        releaseTimeout = nil
+        return model
+    }
+
+    static let flickGrace: TimeInterval = 0.12
 
     var model: WobblyModel? { makeEffect == nil ? deformer as? WobblyModel : nil }
 
@@ -97,6 +121,9 @@ final class WobblyController: NSObject {
     private var overlays: [OverlayWindow] = []
     private var session: DragSession?
     private var pendingClick: PendingClick?
+    private var hoverPoint: CGPoint?
+    private var hoverTimer: DispatchSourceTimer?
+    private var probe: AXBridge.TitleProbe?
     private var recovery: [CGWindowID: Task<Void, Never>] = [:]
     private var drainDrag = false
     private var pendingInputMS: Double?
@@ -144,15 +171,44 @@ final class WobblyController: NSObject {
     /// Keeps the capture's window list current so a drag never has to wait for it. Skipped mid-gesture:
     /// raising the grabbed window activates its app, and the refresh would compete with that capture.
     @objc private func refreshCaptureContent() {
+        invalidateProbe()
         guard session == nil, pendingClick == nil else { return }
         Task { await capture.refreshContent() }
+    }
+
+    // Debounce movement. A continuous sweep should do no window enumeration or AX work.
+    private func prepareTitleHit(_ point: CGPoint) {
+        guard session == nil, pendingClick == nil else { return }
+        hoverPoint = point
+        if hoverTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.setEventHandler { [weak self] in
+                guard let self, let point = self.hoverPoint, self.session == nil, self.pendingClick == nil,
+                      self.settings.enabled, self.settings.titleBarDrag,
+                      let info = WindowLocator.window(at: point),
+                      point.y - info.frame.minY <= 120 else { return }
+                self.probe = AXBridge.TitleProbe(info, at: point)
+            }
+            timer.resume()
+            hoverTimer = timer
+        }
+        hoverTimer?.schedule(deadline: .now() + .milliseconds(20), leeway: .milliseconds(4))
+    }
+
+    private func invalidateProbe() {
+        hoverPoint = nil
+        probe = nil
     }
 
     /// Returns true if the event should be swallowed.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
         switch type {
+        case .mouseMoved:
+            prepareTitleHit(event.location)
+            return false
         case .leftMouseDown:
+            defer { invalidateProbe() }
             drainDrag = false
             let start = CACurrentMediaTime()
             let windows = WindowList()
@@ -172,7 +228,6 @@ final class WobblyController: NSObject {
             if !consumed { checkForResize(endingAt: event.location) }
             return consumed
         case .flagsChanged:
-            session?.easeUntil = WindowHandoff.isLayoutChord(event.flags) ? CACurrentMediaTime() + 0.06 : 0
             flagsChanged(event.flags)
             return false
         case .keyDown:
@@ -189,6 +244,7 @@ final class WobblyController: NSObject {
 
     /// Ends any running animation and leaves the real window where it belongs.
     func cancelAll() {
+        invalidateProbe()
         zoomTimer?.invalidate()
         pendingZoom = nil
         precapture?.task.cancel()
@@ -201,10 +257,10 @@ final class WobblyController: NSObject {
     // MARK: - Mouse
 
     private func mouseDown(_ event: CGEvent, windows: WindowList) -> Bool {
-        guard settings.enabled, !WindowHandoff.isLayoutChord(event.flags) else { return false }
+        guard settings.enabled else { return false }
         let point = event.location
         let usesModifier = settings.modifier.matches(event.flags)
-        let plainClick = event.flags.intersection(DragModifier.relevantFlags).isEmpty
+        let plainClick = WindowHandoff.permitsTitleDrag(event.flags)
         guard usesModifier || (settings.titleBarDrag && plainClick) else { return false }
 
         if let current = session {
@@ -248,7 +304,7 @@ final class WobblyController: NSObject {
         let local = CGPoint(x: point.x - info.frame.minX, y: point.y - info.frame.minY)
         guard local.y >= Self.resizeBorder, local.y <= 120,
               local.x >= Self.resizeBorder, info.frame.width - local.x >= Self.resizeBorder else { return false }
-        guard let axWindow = AXBridge.titleBarCandidate(info, at: point),
+        guard let axWindow = AXBridge.titleBarCandidate(info, at: point, probe: probe),
               let downEvent = event.copy() else { return false }
         prefetch(info)
         pendingClick = PendingClick(window: info, point: point, axWindow: axWindow, downEvent: downEvent)
@@ -278,13 +334,9 @@ final class WobblyController: NSObject {
             lastFrameMS = nil
             if session.deformer != nil { measurePresentation(session) }
         }
-        session.cursor = point
         guard !session.isAborted else { return true }
-
-        session.origin = CGPoint(x: point.x - session.grabLocal.x, y: point.y - session.grabLocal.y)
-        if let model = session.model {
-            model.moveGrab(to: SIMD2(point), origin: SIMD2(session.origin))
-        } else if let axWindow = session.axWindow {
+        session.trackMotion(to: point, at: time)
+        if session.model == nil, let axWindow = session.axWindow {
             // No capture yet: move the real window rigidly.
             mover.move(axWindow, to: session.origin)
         }
@@ -311,15 +363,24 @@ final class WobblyController: NSObject {
             return true
         }
 
-        session.cursor = point
+        session.trackMotion(to: point, at: Double(event.timestamp) * 1e-9)
         session.origin = finalOrigin(for: session, cursor: point)
         session.phase = .settling
         if session.live?.hasDeliveredFrame == false { session.live = nil }
         if let model = session.model {
             model.release(origin: SIMD2(session.origin))
-        } else if let axWindow = session.axWindow {
-            mover.move(axWindow, to: session.origin)
-            tearDown()
+        } else {
+            if let axWindow = session.axWindow { mover.move(axWindow, to: session.origin) }
+            session.pendingModel?.release(origin: SIMD2(session.origin))
+            if session.pendingModel != nil, session.firstMotion != nil {
+                // Commit the drop now. Let only this drag's in-flight capture finish the wobble.
+                session.releaseTimeout = Task { [weak self, weak session] in
+                    do { try await Task.sleep(for: .seconds(DragSession.flickGrace)) } catch { return }
+                    guard let self, let session, self.session === session, session.deformer == nil else { return }
+                    session.pendingModel = nil
+                    if session.axResolved { self.tearDown() }
+                }
+            } else if session.axResolved { tearDown() }
         }
         // If AX hasn't answered yet, `axResolved` will place the window when it does.
         return true
@@ -359,6 +420,10 @@ final class WobblyController: NSObject {
         let session = DragSession(window: info, cursor: point)
         recovery.removeValue(forKey: info.id)?.cancel()
         self.session = session
+        let spring = WobblyModel(size: SIMD2(Float(info.frame.width), Float(info.frame.height)),
+                                 origin: SIMD2(info.frame.origin), settings: settings.physics)
+        spring.grab(at: SIMD2(point))
+        session.pendingModel = spring
         session.needsActivationCapture = NSWorkspace.shared.frontmostApplication?.processIdentifier != info.pid
         if let candidate {
             // The title-bar hit already checked the ID and fullscreen state. Make the
@@ -389,7 +454,7 @@ final class WobblyController: NSObject {
         let task = precapture.task
         Task {
             let cached = await task.value
-            guard self.session === session, session.mouseDown else { return }
+            guard self.session === session, session.pendingModel != nil else { return }
             if let frame = cached, frame.pointSize == info.frame.size {
                 attach(frame, to: session)
             } else {
@@ -451,6 +516,7 @@ final class WobblyController: NSObject {
 
     // An external move owns the new position. Restoring to session.origin here would undo it.
     private func windowMoved(_ element: AXUIElement, pid: pid_t) {
+        invalidateProbe()
         guard let session, session.window.pid == pid, let ax = session.axWindow, CFEqual(element, ax),
               let parked = session.parkedFrame else { return }
         switch session.phase {
@@ -467,6 +533,7 @@ final class WobblyController: NSObject {
     /// Called by the AX observer when a window of the active app changes size. With no mouse button
     /// pressed it's a programmatic change (zoom, Fill, Rectangle…); wait for the animation to finish.
     private func windowResized(_ element: AXUIElement, pid: pid_t) {
+        invalidateProbe()
         guard settings.enabled, settings.maximizeEffect, NSEvent.pressedMouseButtons == 0 else { return }
         pendingZoom = (element, pid)
         zoomTimer?.invalidate()
@@ -555,7 +622,7 @@ final class WobblyController: NSObject {
         }
         if session.deformer == nil {
             mover.move(axWindow, to: session.origin)
-            if !session.mouseDown { self.tearDown() }
+            if !session.mouseDown && session.pendingModel == nil { self.tearDown() }
         }
         if self.session === session, session.needsActivationCapture { recaptureAfterRaise(session) }
     }
@@ -601,9 +668,8 @@ final class WobblyController: NSObject {
 
     private func attach(_ frame: CapturedFrame, to session: DragSession) {
         guard self.session === session, session.deformer == nil, !session.hidden else { return }
-        if session.makeEffect == nil {
-            guard case .dragging = session.phase else { return }
-        }
+        guard session.makeEffect != nil || (!session.isAborted && session.pendingModel != nil &&
+              (session.mouseDown || CACurrentMediaTime() - session.releasedAt <= DragSession.flickGrace)) else { return }
         guard renderer.setFrame(frame) else { return }
         measurePresentation(session)
         session.drawShadow = settings.shadow
@@ -616,7 +682,7 @@ final class WobblyController: NSObject {
             deformer = make(frame.pointSize)
         } else {
             let mode = settings.captureMode
-            if mode != .snapshot {
+            if session.mouseDown && mode != .snapshot {
                 // Even constructing SCStream can block. Submit the first frame first and
                 // skip the entire stream setup on short flicks.
                 session.startLive = Task { [weak self, weak session] in
@@ -626,15 +692,10 @@ final class WobblyController: NSObject {
                     session.live = self.capture.liveCapture(for: frame, mode: mode)
                 }
             }
-            let model = WobblyModel(
-                size: SIMD2(Float(frame.pointSize.width), Float(frame.pointSize.height)),
-                origin: SIMD2(session.origin),
-                settings: settings.physics)
-            model.grab(at: SIMD2(session.cursor))
+            guard let model = session.takeModel(at: CACurrentMediaTime()) else { return }
             deformer = model
         }
         session.deformer = deformer
-        session.hideCountdown = 1
 
         // The real window stays underneath with its native shadow until it is parked.
         renderer.shadowOpacity = 0
@@ -647,12 +708,14 @@ final class WobblyController: NSObject {
     }
 
     private func measurePresentation(_ session: DragSession) {
-        guard let start = session.firstMotion, start > 0 else { return }
+        let start = session.firstMotion ?? 0
         lastMeasuredMotion = start
-        renderer.onPresented = { [weak self] time in
-            guard time >= start else { return }
+        renderer.onPresented = { [weak self, weak session] time in
+            guard time > 0, time >= start else { return }
             Task { @MainActor in
-                guard let self, self.lastMeasuredMotion == start else { return }
+                guard let self, let session, self.session === session else { return }
+                session.framePresented = true
+                guard start > 0, self.lastMeasuredMotion == start, self.lastFrameMS == nil else { return }
                 self.lastFrameMS = (time - start) * 1000
             }
         }
@@ -690,7 +753,6 @@ final class WobblyController: NSObject {
                 session.shadow = frame.shadow
             }
             deformer.step(Float(dt))
-            if now < session.easeUntil { session.model?.easeTowardRest(Float(dt)) }
             if case .settling = session.phase, deformer.isSettled {
                 deformer.snapToRest()
                 beginRestore(session)
@@ -718,13 +780,14 @@ final class WobblyController: NSObject {
     }
 
     private func hideRealWindowIfDue(_ session: DragSession) {
-        guard let countdown = session.hideCountdown, session.axResolved, let axWindow = session.axWindow else { return }
-        guard countdown <= 0 else {
-            session.hideCountdown = countdown - 1
+        guard !session.hidden, session.axResolved, let axWindow = session.axWindow else { return }
+        // A submitted drawable may be dropped. Keep moving the native window
+        // until Metal confirms that a frame reached the display.
+        guard session.framePresented else {
+            if session.mouseDown { mover.move(axWindow, to: session.origin) }
+            measurePresentation(session)
             return
         }
-        // The overlay has been on screen for a couple of frames: now it's safe to park the real window.
-        session.hideCountdown = nil
         session.hidden = true
         let parking = parkingPoint()
         let screens = NSScreen.screens.map(\.cgVisibleFrame)
@@ -751,7 +814,6 @@ final class WobblyController: NSObject {
     }
 
     private func beginRestore(_ session: DragSession) {
-        session.hideCountdown = nil
         session.live = nil
         session.phase = .restoring(deadline: CACurrentMediaTime() + 0.5)
         let target = safeTarget(session)
@@ -886,6 +948,8 @@ final class WobblyController: NSObject {
     }
 
     private func clearOverlays() {
+        session?.releaseTimeout?.cancel()
+        session?.pendingModel = nil
         session?.startLive?.cancel()
         session?.live = nil
         watcher?.cancel()

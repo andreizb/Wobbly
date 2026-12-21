@@ -14,6 +14,15 @@ final class WindowHandoffTests: XCTestCase {
         XCTAssertFalse(WindowHandoff.canRegrab(anchor: point, local: point, elapsed: 0.3))
     }
 
+    func testFnControlDoesNotStealATitleBarDrag() {
+        XCTAssertTrue(WindowHandoff.permitsTitleDrag([]))
+        XCTAssertTrue(WindowHandoff.permitsTitleDrag(.maskSecondaryFn))
+        XCTAssertTrue(WindowHandoff.permitsTitleDrag([.maskSecondaryFn, .maskControl]))
+        XCTAssertFalse(WindowHandoff.permitsTitleDrag(.maskControl))
+        XCTAssertFalse(WindowHandoff.permitsTitleDrag(.maskCommand))
+        XCTAssertFalse(WindowHandoff.permitsTitleDrag([.maskControl, .maskSecondaryFn, .maskCommand]))
+    }
+
     func testOnlyLayoutCommandsInterruptDragging() {
         let chord: CGEventFlags = [.maskControl, .maskSecondaryFn]
         for key: Int64 in [3, 8, 15, 123, 124, 125, 126] {

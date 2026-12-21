@@ -66,22 +66,46 @@ enum AXBridge {
         kAXWindowRole as String, kAXToolbarRole as String, kAXGroupRole as String, kAXStaticTextRole as String,
     ]
 
-    // Only the owning app can answer whether a point is a toolbar control. A busy
-    // app must get native input instead of stalling the event tap for its AX timeout.
-    private final class HitResult: @unchecked Sendable {
-        var window: AXUIElement?
+    /// One short-lived query, shared by a stationary pointer and the next press.
+    /// No pixel data is read until an actual press.
+    final class TitleProbe: @unchecked Sendable {
+        private let info: WindowInfo
+        private let point: CGPoint
+        private let start = ProcessInfo.processInfo.systemUptime
+        private let started = DispatchGroup()
+        private let done = DispatchGroup()
+        private var window: AXUIElement?
+
+        init(_ info: WindowInfo, at point: CGPoint) {
+            self.info = info
+            self.point = point
+            started.enter()
+            done.enter()
+            AXBridge.queue(for: info.pid).async { [self] in
+                started.leave()
+                defer { done.leave() }
+                guard ProcessInfo.processInfo.systemUptime - start < 0.1 else { return }
+                window = AXBridge.titleBarWindow(info, at: point)
+            }
+        }
+
+        func matches(_ other: WindowInfo, at cursor: CGPoint) -> Bool {
+            info.id == other.id && info.pid == other.pid && info.frame == other.frame &&
+            point == cursor && ProcessInfo.processInfo.systemUptime - start < 0.5
+        }
+
+        func result() -> AXUIElement? {
+            // A blocked application must not hold up the global event tap.
+            let now = DispatchTime.now()
+            guard started.wait(timeout: now + .milliseconds(2)) == .success,
+                  done.wait(timeout: now + .milliseconds(12)) == .success else { return nil }
+            return window
+        }
     }
 
-    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint) -> AXUIElement? {
-        let result = HitResult()
-        let deadline = DispatchTime.now() + .milliseconds(8)
-        let work = DispatchWorkItem {
-            guard DispatchTime.now() < deadline else { return }
-            result.window = titleBarWindow(info, at: point)
-        }
-        queue(for: info.pid).async(execute: work)
-        guard work.wait(timeout: deadline) == .success else { return nil }
-        return result.window
+    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint, probe: TitleProbe? = nil) -> AXUIElement? {
+        if let probe, probe.matches(info, at: point) { return probe.result() }
+        return TitleProbe(info, at: point).result()
     }
 
     /// Return the hit-tested window so the drag can reuse it after checking the CGWindowID.
@@ -97,7 +121,8 @@ enum AXBridge {
 
         let height = 2 * (closeFrame.midY - info.frame.minY)
         guard height >= 20, height <= 120, point.y - info.frame.minY <= height else { return nil }
-        guard !hasFocusedSheet(window, pid: info.pid), windowID(of: window) == info.id,
+        guard !hasFocusedSheet(window, pid: info.pid),
+              windowID(of: window).map({ $0 == info.id }) ?? (frame(of: window).map { matches($0, info.frame) } ?? false),
               !isFullScreen(window) else { return nil }
         AXUIElementSetMessagingTimeout(window, 0)
         return window

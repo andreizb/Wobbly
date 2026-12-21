@@ -91,7 +91,7 @@ final class Settings {
     }
 
     var captureMode: CaptureMode {
-        get { CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .automatic }
+        get { CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .snapshot }
         set { defaults.set(newValue.rawValue, forKey: "captureMode") }
     }
 
@@ -146,7 +146,7 @@ final class Settings {
     }
 
     func resetToDefaults() {
-        captureMode = .automatic
+        captureMode = .snapshot
         preset = .realistic
         tilesX = Self.defaultTilesX
         tilesY = Self.defaultTilesY

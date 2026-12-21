@@ -4,6 +4,13 @@
 import CoreGraphics
 
 enum WindowHandoff {
+    // Fn-Control by itself does not own the gesture. Preserve Control-click menus,
+    // Command-dragging toolbar items and other modified clicks.
+    static func permitsTitleDrag(_ flags: CGEventFlags) -> Bool {
+        let modifiers = flags.intersection(DragModifier.relevantFlags)
+        return modifiers.isEmpty || (modifiers == .maskControl && flags.contains(.maskSecondaryFn))
+    }
+
     static func isLayoutChord(_ flags: CGEventFlags) -> Bool {
         flags.contains([.maskSecondaryFn, .maskControl])
     }

@@ -23,15 +23,15 @@ The menu bar icon lets you pick a preset (Subtle, Realistic, Exaggerated, Extrem
 
 Choose a mode from the menu bar. Changes apply to the next drag.
 
-- **Automatic** (default) requests up to 60 fps for buffers up to 4 megapixels and 30 fps up to 12 megapixels, including shadow padding. Larger captures, Low Power Mode and serious or critical thermal pressure use a snapshot.
+- **Automatic** requests up to 60 fps for buffers up to 4 megapixels and 30 fps up to 12 megapixels, including shadow padding. Larger captures, Low Power Mode and serious or critical thermal pressure use a snapshot.
 - **Live** requests up to 60 fps even on large displays. It can use more power and memory.
-- **Snapshot** keeps the window content still while the mesh animates.
+- **Snapshot** (default) keeps the window content still while the mesh animates.
 
 Drags start with a screenshot. After 90 ms the app can start a video-only ScreenCaptureKit stream for that window. If no usable frame arrives, the screenshot stays visible. Apps may pause video while parked off screen. Resize and maximize effects use screenshots. The animation follows the cursor's display refresh rate independently of capture speed.
 
 ### Responsiveness
 
-A title-bar hit has an 8 ms Accessibility budget. A timeout lets macOS handle the gesture normally. Grabbing the same spot within 250 ms of release can reuse the settling animation. Pressing Fn and Control alone keeps the drag active. Center, Fill, Return to Previous Size and arrow shortcuts hand control to macOS.
+After the pointer pauses for 20 ms, Wobbly checks the title bar via Accessibility without capturing pixels. A click at the same point on the same window can reuse this check for 500 ms. A cold check has a 12 ms total budget, including at most 2 ms waiting for the queue. A timeout lets macOS handle the gesture normally. Grabbing the same spot within 250 ms of release can reuse the settling animation. You can start a title-bar drag with Fn and Control held, or press and release them during a drag. Center, Fill, Return to Previous Size and arrow shortcuts hand control to macOS.
 
 The menu shows the latest successful drag's mouse-down handler time and the first overlay presentation measured from the first accepted drag event. A dash means no presentation timestamp is available. These values stay in memory. The first rigid move may precede the overlay.
 

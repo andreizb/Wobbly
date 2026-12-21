@@ -14,7 +14,7 @@ final class PerformanceTests: XCTestCase {
         let start = CACurrentMediaTime()
         XCTAssertNil(AXBridge.titleBarCandidate(info, at: .zero))
         let elapsed = CACurrentMediaTime() - start
-        XCTAssertLessThan(elapsed, 0.1)
+        XCTAssertLessThan(elapsed, 0.020)
         if ProcessInfo.processInfo.environment["WOBBLY_BENCH"] == "1" { print("BENCH busy AX ms", elapsed * 1000) }
     }
 

@@ -95,6 +95,7 @@ public final class WobblyModel: WindowDeformer {
     private let stepsPerSecond: Float
     private var accumulator: Float = 0
     private var anchor: Int?
+    private var topGrip = false
     private var lastGrabPoint = SIMD2<Float>.zero
 
     public init(size: SIMD2<Float>, origin: SIMD2<Float>, settings: WobblySettings = .realistic) {
@@ -146,17 +147,30 @@ public final class WobblyModel: WindowDeformer {
     /// Pins the node closest to the cursor; from then on it moves with it.
     public func grab(at point: SIMD2<Float>) {
         if let anchor { immobile[anchor] = false }
+        topGrip = point.y - origin.y <= min(96, size.y * 0.2)
         let a = nearestObject(point)
         anchor = a
-        immobile[a] = true
-        velocities[a] = .zero
+        for i in positions.indices {
+            immobile[i] = i == a || (topGrip && i < Self.gridWidth)
+            if immobile[i] {
+                positions[i] = restPosition(i)
+                velocities[i] = .zero
+            }
+        }
         lastGrabPoint = point
         isGrabbed = true
     }
 
     public func moveGrab(to point: SIMD2<Float>, origin: SIMD2<Float>) {
         guard let anchor else { return }
-        positions[anchor] += point - lastGrabPoint
+        // A Bézier control node is not the surface under the mouse. Moving just
+        // one interior node used to advance a center title grip by ~37% at best.
+        // Translate the grip row immediately and let the rest of the sheet trail.
+        let delta = point - lastGrabPoint
+        for i in positions.indices {
+            let weight: Float = i == anchor || (topGrip && i < Self.gridWidth) ? 1 : 0.78
+            positions[i] += delta * weight
+        }
         lastGrabPoint = point
         self.origin = origin
     }
@@ -164,8 +178,11 @@ public final class WobblyModel: WindowDeformer {
     /// As in GNOME, the grabbed node stays pinned and the rest finishes wobbling around it.
     /// If the final destination is adjusted (e.g. below the menu bar), the node shifts with it.
     public func release(origin newOrigin: SIMD2<Float>) {
-        if let anchor { positions[anchor] += newOrigin - origin }
+        let correction = newOrigin - origin
+        for i in positions.indices { positions[i] += correction }
         origin = newOrigin
+        for i in positions.indices { immobile[i] = i == anchor }
+        if let anchor { positions[anchor] = restPosition(anchor) }
         isGrabbed = false
     }
 
