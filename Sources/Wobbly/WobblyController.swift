@@ -35,8 +35,6 @@ private final class DragSession {
     var hidden = false
     /// The overlay draws the shadow: only while the real window, with its native one, is parked.
     var overlayShadow = false
-    /// Title bar height if the drag started on it (nil if it started with the shortcut).
-    var titleBarHeight: CGFloat?
     /// Mouse-less effects (maximize, resize): they create their deformer once the capture arrives.
     var makeEffect: ((CGSize) -> WindowDeformer)?
     var tiles: (x: Int, y: Int)?
@@ -71,7 +69,6 @@ final class WobblyController: NSObject {
     private struct PendingClick {
         let window: WindowInfo
         let point: CGPoint
-        let titleBarHeight: CGFloat
         let downEvent: CGEvent
     }
 
@@ -167,10 +164,10 @@ final class WobblyController: NSObject {
 
         if let current = session {
             let frame = CGRect(origin: current.origin, size: current.window.frame.size)
-            // Grabbing the window again while it is still wobbling: keep using the same mesh.
-            if case .settling = current.phase, let model = current.model {
-                let inTitleBar = point.y - frame.minY <= (current.titleBarHeight ?? 0)
-                if frame.contains(point) && (usesModifier || inTitleBar) {
+            // Only the explicit shortcut can skip hit-testing. A plain click may land
+            // on a toolbar control even while the previous drag is settling.
+            if usesModifier, case .settling = current.phase, let model = current.model {
+                if frame.contains(point) {
                     current.phase = .dragging
                     current.mouseDown = true
                     current.cursor = point
@@ -185,7 +182,7 @@ final class WobblyController: NSObject {
 
         guard let info = WindowLocator.window(at: point, in: windows) else { return false }
         if usesModifier {
-            beginSession(info, at: point, titleBarHeight: nil)
+            beginSession(info, at: point)
             return true
         }
 
@@ -197,9 +194,9 @@ final class WobblyController: NSObject {
         // Start capturing before asking the app about its title bar: the capture is what takes longest, and
         // it doesn't depend on the answer. If the click turns out not to be on the title bar, it's discarded.
         prefetch(info)
-        guard let height = AXBridge.titleBarHeight(info, at: point),
+        guard AXBridge.titleBarHeight(info, at: point) != nil,
               let downEvent = event.copy() else { return false }
-        pendingClick = PendingClick(window: info, point: point, titleBarHeight: height, downEvent: downEvent)
+        pendingClick = PendingClick(window: info, point: point, downEvent: downEvent)
         return true
     }
 
@@ -207,7 +204,7 @@ final class WobblyController: NSObject {
         if let pending = pendingClick {
             guard hypot(point.x - pending.point.x, point.y - pending.point.y) >= 4 else { return true }
             pendingClick = nil
-            beginSession(pending.window, at: pending.point, titleBarHeight: pending.titleBarHeight)
+            beginSession(pending.window, at: pending.point)
         }
 
         guard let session, session.mouseDown else { return false }
@@ -275,10 +272,9 @@ final class WobblyController: NSObject {
         precapture = (info.id, CACurrentMediaTime(), task)
     }
 
-    private func beginSession(_ info: WindowInfo, at point: CGPoint, titleBarHeight: CGFloat?) {
+    private func beginSession(_ info: WindowInfo, at point: CGPoint) {
         if let previous = self.session { finishImmediately(previous, wait: false) }
         let session = DragSession(window: info, cursor: point)
-        session.titleBarHeight = titleBarHeight
         self.session = session
         resolveAXWindow(for: session, hitPoint: point)
 

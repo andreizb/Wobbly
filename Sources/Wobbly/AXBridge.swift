@@ -79,7 +79,26 @@ enum AXBridge {
 
         let height = 2 * (closeFrame.midY - info.frame.minY)
         guard height >= 20, height <= 120, point.y - info.frame.minY <= height else { return nil }
+        guard !hasFocusedSheet(window, pid: info.pid) else { return nil }
         return height
+    }
+
+    /// During Customize Toolbar, Safari still hit-tests parts of the toolbar as draggable
+    /// groups. Leave the entire gesture to the app while its sheet owns this window.
+    private static func hasFocusedSheet(_ window: AXUIElement, pid: pid_t) -> Bool {
+        let app = limit(AXUIElementCreateApplication(pid), 0.1)
+        guard let focus = element(app, kAXFocusedUIElementAttribute).map({ limit($0, 0.1) }) else { return false }
+        let sheet: AXUIElement
+        if role(of: focus) == kAXSheetRole as String {
+            sheet = focus
+        } else {
+            guard let top = element(focus, kAXTopLevelUIElementAttribute).map({ limit($0, 0.1) }),
+                  !CFEqual(top, window), role(of: top) == kAXSheetRole as String else { return false }
+            sheet = top
+        }
+        // Some apps omit the owning window. Prefer native input in that case.
+        guard let owner = element(sheet, kAXWindowAttribute) else { return true }
+        return CFEqual(owner, window)
     }
 
     /// Walks up from `hit` to its window and returns it only if every element on the way is draggable.
