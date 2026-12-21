@@ -6,12 +6,11 @@ import XCTest
 @testable import Wobbly
 
 final class WindowHandoffTests: XCTestCase {
-    func testRegrabRequiresTheOriginalValidatedPointAndRecentRelease() {
-        let point = CGPoint(x: 200, y: 20)
-        XCTAssertTrue(WindowHandoff.canRegrab(anchor: point, local: point, elapsed: 0.08))
-        XCTAssertFalse(WindowHandoff.canRegrab(anchor: nil, local: point, elapsed: 0.08))
-        XCTAssertFalse(WindowHandoff.canRegrab(anchor: point, local: CGPoint(x: 204, y: 20), elapsed: 0.08))
-        XCTAssertFalse(WindowHandoff.canRegrab(anchor: point, local: point, elapsed: 0.3))
+    func testTitleCandidateIsInsideWindow() {
+        let frame = CGRect(x: -200, y: 30, width: 900, height: 600)
+        XCTAssertTrue(WindowHandoff.isCandidate(CGPoint(x: -120, y: 54), in: frame))
+        XCTAssertFalse(WindowHandoff.isCandidate(CGPoint(x: -220, y: 54), in: frame))
+        XCTAssertFalse(WindowHandoff.isCandidate(CGPoint(x: -120, y: 250), in: frame))
     }
 
     func testFnControlDoesNotStealATitleBarDrag() {
@@ -61,16 +60,10 @@ final class WindowHandoffTests: XCTestCase {
     private let screens = [CGRect(x: 0, y: 25, width: 1440, height: 875),
                            CGRect(x: -1920, y: -300, width: 1920, height: 1050)]
 
-    func testBackgroundCoversPendingMoveAcrossDisplays() {
-        let start = CGRect(x: -600, y: 80, width: 900, height: 600)
-        let next = start.offsetBy(dx: 92, dy: -45)
-        let area = WindowHandoff.cover(native: start, requested: next.origin)
-        XCTAssertTrue(area.contains(start))
-        XCTAssertTrue(area.contains(next))
-        XCTAssertFalse(WindowHandoff.externalMove(from: start, to: next, covered: area, elapsed: 0.016))
-        XCTAssertTrue(WindowHandoff.externalMove(from: start, to: next, covered: area, elapsed: 0.2))
-        XCTAssertTrue(WindowHandoff.externalMove(from: start, to: next.offsetBy(dx: 900, dy: 0), covered: area, elapsed: 0.01))
-        XCTAssertFalse(WindowHandoff.externalMove(from: start, to: nil, covered: area, elapsed: 1))
+    func testResizeCannotMasqueradeAsDrag() {
+        let frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        XCTAssertTrue(WindowHandoff.sameSize(frame, frame.offsetBy(dx: 100, dy: 80)))
+        XCTAssertFalse(WindowHandoff.sameSize(frame, frame.insetBy(dx: 2, dy: 3)))
     }
 
     func testRecoverFromCornerGapAndDisconnectedDisplay() {

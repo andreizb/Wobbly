@@ -7,14 +7,18 @@ import Foundation
 
 /// Session-level mouse event tap. Requires the Accessibility permission because it can
 /// swallow events (if the handler returns true, the app underneath never receives them).
-@MainActor
-final class EventTap {
-    typealias Handler = (CGEventType, CGEvent) -> Bool
+final class EventTap: @unchecked Sendable {
+    static let replayMarker: Int64 = 0x574F4242
+    typealias Handler = @MainActor (CGEventType, CGEvent) -> Bool
 
-    var onDisabled: (() -> Void)?
+    var onDisabled: (@MainActor () -> Void)?
+    private let settings = Settings()
+    // Accessed only by the input thread.
+    private var ownsSequence = false
     private let handler: Handler
     private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+    private let lock = NSLock()
+    private var loop: CFRunLoop?
 
     init(handler: @escaping Handler) {
         self.handler = handler
@@ -22,7 +26,7 @@ final class EventTap {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown]
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -33,40 +37,70 @@ final class EventTap {
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
 
-        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
         self.tap = tap
-        self.source = source
+        // Never put a blocking event tap on the run loop that acquires Metal
+        // drawables or starts ScreenCaptureKit. A slow draw must not stall macOS.
+        let worker = Thread { [self] in
+            let current = CFRunLoopGetCurrent()!
+            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+            lock.lock()
+            guard self.tap === tap else { lock.unlock(); return }
+            loop = current
+            CFRunLoopAddSource(current, source, .defaultMode)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            lock.unlock()
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(current, source, .defaultMode)
+        }
+        worker.name = "Wobbly input"
+        worker.qualityOfService = .userInteractive
+        worker.start()
         return true
     }
 
     func stop() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        lock.lock()
+        defer { lock.unlock() }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let loop { CFRunLoopStop(loop) }
+        loop = nil
         tap = nil
-        source = nil
     }
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            onDisabled?()
+            lock.unlock()
+            ownsSequence = false
+            DispatchQueue.main.async { [weak self] in self?.onDisabled?() }
             return false
         }
-        if type == .keyDown {
-            // Forward only layout shortcuts. Never consume a keyboard event.
-            if WindowHandoff.isLayoutChord(event.flags) { _ = handler(type, event) }
-            return false
+        if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
+        if type == .keyDown && !WindowHandoff.isLayoutCommand(event.flags,
+            keyCode: event.getIntegerValueField(.keyboardEventKeycode)) { return false }
+        if type == .leftMouseDown {
+            ownsSequence = false
+            if settings.enabled && (settings.modifier.matches(event.flags) || (settings.titleBarDrag && WindowHandoff.isLayoutChord(event.flags) && WindowHandoff.permitsTitleDrag(event.flags))) {
+                // Only an explicit shortcut needs a synchronous ownership decision.
+                ownsSequence = DispatchQueue.main.sync { handler(type, event) }
+                return ownsSequence
+            }
         }
-        return handler(type, event)
+        let consume = type != .keyDown && ownsSequence
+        if type == .leftMouseUp { ownsSequence = false }
+        guard let copy = event.copy() else { return consume }
+        DispatchQueue.main.async { [weak self] in _ = self?.handler(type, copy) }
+        return consume
     }
 }
 
 private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     guard let refcon else { return Unmanaged.passUnretained(event) }
     let tap = Unmanaged<EventTap>.fromOpaque(refcon).takeUnretainedValue()
-    // The run loop source lives on the main thread.
-    let swallow = MainActor.assumeIsolated { tap.handle(type: type, event: event) }
+    let swallow = tap.handle(type: type, event: event)
     return swallow ? nil : Unmanaged.passUnretained(event)
 }

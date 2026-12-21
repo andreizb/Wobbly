@@ -23,7 +23,7 @@ The menu bar icon lets you pick a preset (Subtle, Realistic, Exaggerated, Extrem
 
 Choose a mode from the menu bar. Changes apply to the next drag.
 
-- **Automatic** requests up to 60 fps for buffers up to 4 megapixels and 30 fps up to 12 megapixels, including shadow padding. Larger captures, Low Power Mode and serious or critical thermal pressure use a snapshot.
+- **Automatic** requests up to 60 fps for buffers up to 4 megapixels and 30 fps up to 12 megapixels. Larger captures, Low Power Mode and serious or critical thermal pressure use a snapshot.
 - **Live** requests up to 60 fps even on large displays. It can use more power and memory.
 - **Snapshot** (default) keeps the window content still while the mesh animates.
 
@@ -31,9 +31,9 @@ Drags start with a screenshot. After 90 ms the app can start a video-only Screen
 
 ### Responsiveness
 
-After the pointer pauses for 20 ms, Wobbly checks the title bar via Accessibility without capturing pixels. A click at the same point on the same window can reuse this check for 500 ms. A cold check has a 12 ms total budget, including at most 2 ms waiting for the queue. A timeout lets macOS handle the gesture normally. Grabbing the same spot within 250 ms of release can reuse the settling animation. You can start a title-bar drag with Fn and Control held, or press and release them during a drag. Center, Fill, Return to Previous Size and arrow shortcuts hand control to macOS.
+Ordinary title-bar drags go straight to macOS. Wobbly watches the selected window for actual movement. A stationary toolbar, a tab being rearranged, a click or a resize does not start a title animation. Only explicit drag-anywhere shortcuts and validated Fn-Control title grabs use Accessibility to move the window. Layout commands stop rendering.
 
-The menu shows the latest successful drag's mouse-down handler time and the first overlay presentation measured from the first accepted drag event. A dash means no presentation timestamp is available. These values stay in memory. The first rigid move may precede the overlay.
+The menu shows time from the first drag event to observed movement and to the first presented overlay frame. The latest result replaces the previous numeric sample in the local lastDragMetrics preference. A negative firstFrameMS means Metal never reported presentation. No keystrokes, positions or app identifiers are included.
 
 Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the CPU mesh benchmark and the simulated busy-app fallback. Neither measures end-to-end display latency.
 
@@ -42,11 +42,11 @@ Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the CPU
 | Permission | Why |
 |---|---|
 | **Accessibility** | Handle mouse gestures, recognize Fn-Control layout shortcuts and move windows. No keystrokes are stored. |
-| **Screen Recording** | Capture the window and stream the area behind it during the effect. Without it, windows move rigidly. |
+| **Screen Recording** | Capture the individual window for the animation. Without it, windows move rigidly. |
 
 ## How it works
 
-During an effect, ScreenCaptureKit streams a cropped region of the display excluding Wobbly and the target window. This may include other apps, and macOS can show a recording indicator even with Snapshot window content. Frames stay in memory and are never saved or transmitted. Metal draws the live background and the warped window together. The original window remains on its display, then moves to the drop point. If the background is unavailable or the window moves beyond the captured area during startup, dragging continues without deformation.
+The real window stays visible throughout. Metal stretches the trailing edge outward while keeping the leading edge flush with the native window. This limits inward deformation and leaves the desktop behind it visible without a display capture. The grip and settled regions fade back to the original surface. Only the target window is sampled for the effect. If a capture fails, the native title drag continues.
 
 ## Building
 

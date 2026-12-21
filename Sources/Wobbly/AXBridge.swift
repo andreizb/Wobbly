@@ -47,7 +47,7 @@ enum AXBridge {
             return window
         }
 
-        // Last resort: frame match, but only if unambiguous. Guessing would park the wrong window.
+        // Last resort: frame match, but only if unambiguous. Guessing could move the wrong window.
         let candidates = windows.filter { frame(of: $0).map { matches($0, info.frame) } ?? false }
         return candidates.count == 1 ? candidates[0] : nil
     }
@@ -66,19 +66,15 @@ enum AXBridge {
         kAXWindowRole as String, kAXToolbarRole as String, kAXGroupRole as String, kAXStaticTextRole as String,
     ]
 
-    /// One short-lived query, shared by a stationary pointer and the next press.
+    /// Bounded title validation only for the explicit Fn-Control gesture.
     /// No pixel data is read until an actual press.
     final class TitleProbe: @unchecked Sendable {
-        private let info: WindowInfo
-        private let point: CGPoint
         private let start = ProcessInfo.processInfo.systemUptime
         private let started = DispatchGroup()
         private let done = DispatchGroup()
         private var window: AXUIElement?
 
         init(_ info: WindowInfo, at point: CGPoint) {
-            self.info = info
-            self.point = point
             started.enter()
             done.enter()
             AXBridge.queue(for: info.pid).async { [self] in
@@ -87,11 +83,6 @@ enum AXBridge {
                 guard ProcessInfo.processInfo.systemUptime - start < 0.1 else { return }
                 window = AXBridge.titleBarWindow(info, at: point)
             }
-        }
-
-        func matches(_ other: WindowInfo, at cursor: CGPoint) -> Bool {
-            info.id == other.id && info.pid == other.pid && info.frame == other.frame &&
-            point == cursor && ProcessInfo.processInfo.systemUptime - start < 0.5
         }
 
         func result() -> AXUIElement? {
@@ -103,8 +94,7 @@ enum AXBridge {
         }
     }
 
-    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint, probe: TitleProbe? = nil) -> AXUIElement? {
-        if let probe, probe.matches(info, at: point) { return probe.result() }
+    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint) -> AXUIElement? {
         return TitleProbe(info, at: point).result()
     }
 

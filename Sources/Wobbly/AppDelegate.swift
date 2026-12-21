@@ -67,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    /// If we get killed with SIGTERM/SIGINT mid-animation, the real window must not stay parked.
+    /// Stop rendering and tear down the input tap on termination.
     private func installSignalHandlers() {
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
@@ -175,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if let input = controller?.lastInputMS {
             let frame = controller?.lastFrameMS.map { String(format: "%.1f ms", $0) } ?? "—"
-            menu.addItem(NSMenuItem(title: String(format: "Input %.1f ms  ·  First frame %@", input, frame),
+            menu.addItem(NSMenuItem(title: String(format: "Motion %.1f ms  ·  First frame %@", input, frame),
                                     action: nil, keyEquivalent: ""))
         }
         if controller == nil {

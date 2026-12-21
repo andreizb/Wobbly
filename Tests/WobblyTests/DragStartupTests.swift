@@ -80,4 +80,78 @@ final class DragStartupTests: XCTestCase {
             }
         }
     }
+
+    @MainActor func testNativeClicksAndToolbarEditsNeverStartCapture() async {
+        let drag = drag()
+        drag.motionUntil = 1.05
+        XCTAssertEqual(drag.sample(drag.window.frame, at: 1), .wait)
+        XCTAssertEqual(drag.sample(drag.window.frame, at: 1.08), .pause)
+        drag.release(at: 1.1)
+        XCTAssertEqual(drag.sample(drag.window.frame, at: 1.16), .end)
+        XCTAssertFalse(drag.observedMotion)
+    }
+
+    @MainActor func testOnlyActualNativeMotionRequestsCaptureOnce() async {
+        let drag = drag()
+        let frame = drag.window.frame
+        XCTAssertEqual(drag.sample(frame.offsetBy(dx: 4, dy: 1), at: 1), .capture)
+        for i in 1...100 {
+            XCTAssertEqual(drag.sample(frame.offsetBy(dx: CGFloat(i), dy: 40), at: 1 + Double(i) / 120), .draw)
+        }
+        let drop = frame.offsetBy(dx: 100, dy: 40)
+        drag.release(at: 2)
+        XCTAssertEqual(drag.sample(drop, at: 2.03), .draw)
+        XCTAssertTrue(drag.releaseCommitted)
+        XCTAssertEqual(drag.origin, drop.origin)
+        XCTAssertEqual(drag.sample(frame, at: 2.04), .end)
+        XCTAssertEqual(drag.origin, drop.origin)
+    }
+
+    @MainActor func testLateNativeMoveAfterMouseUpAndWindowLoss() async {
+        let drag = drag()
+        let frame = drag.window.frame
+        drag.release(at: 1)
+        XCTAssertEqual(drag.sample(frame, at: 1.008), .wait)
+        XCTAssertEqual(drag.sample(frame.offsetBy(dx: 42, dy: 3), at: 1.016), .capture)
+        XCTAssertEqual(drag.sample(frame.insetBy(dx: 4, dy: 0), at: 1.02), .end)
+        XCTAssertEqual(drag.sample(nil, at: 1.03), .end)
+    }
+
+    @MainActor func testPauseThenResumeKeepsModelAndCapture() async throws {
+        let drag = drag()
+        let frame = drag.window.frame
+        XCTAssertEqual(drag.sample(frame, at: 1), .pause)
+        XCTAssertEqual(drag.sample(frame.offsetBy(dx: 30, dy: 0), at: 1.5), .capture)
+        let model = try XCTUnwrap(drag.takeModel(at: 1.52))
+        drag.deformer = model
+        for _ in 0..<480 { model.step(1 / 120) }
+        XCTAssertEqual(drag.sample(frame.offsetBy(dx: 130, dy: 0), at: 6), .draw)
+        XCTAssertTrue(drag.model === model)
+        XCTAssertGreaterThan(model.maxDisplacement, 80)
+    }
+
+    func testCompositeCoversEveryEdgeAndPreservesSwing() {
+        for rate in [60, 120, 144] {
+            let size = SIMD2<Float>(1200, 800)
+            let spring = WobblyModel(size: size, origin: .zero)
+            spring.grab(at: SIMD2(600, 20))
+            var vertices = [SIMD4<Float>]()
+            var peak: Float = 0
+            for i in 1...rate {
+                let origin = SIMD2<Float>(Float(i) * 900 / Float(rate), 0)
+                spring.moveGrab(to: origin + SIMD2(600, 20), origin: origin)
+                spring.step(1 / Float(rate))
+                spring.fillVertices(tilesX: 16, tilesY: 14, outset: (40,40,40,40), into: &vertices)
+                NativeMesh.cover(&vertices, columns: 19, origin: origin, size: size)
+                for v in vertices {
+                    if v.z == 0 { XCTAssertLessThanOrEqual(v.x, origin.x + 0.001) }
+                    if v.z == 1 { XCTAssertGreaterThanOrEqual(v.x, origin.x + size.x - 0.001) }
+                    if v.w == 0 { XCTAssertLessThanOrEqual(v.y, origin.y + 0.001) }
+                    if v.w == 1 { XCTAssertGreaterThanOrEqual(v.y, origin.y + size.y - 0.001) }
+                    if v.z == 0 && v.w == 1 { peak = max(peak, origin.x - v.x) }
+                }
+            }
+            XCTAssertGreaterThan(peak, 120)
+        }
+    }
 }

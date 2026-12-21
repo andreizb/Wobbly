@@ -8,51 +8,56 @@ import WobblyCore
 
 @MainActor
 final class DragSession {
-    enum Phase {
-        /// The mouse is holding the window.
-        case dragging
-        /// Released (or effect in progress): the jelly settles at `origin`.
-        case settling
-        /// Real window being moved back into place; waiting for the app to apply it.
-        case restoring(deadline: CFTimeInterval)
-        /// The real window is visible again: fading out the overlay's shadow, then removing the overlay.
-        case closing(ticksLeft: Int)
-        /// Can't animate (full screen, no AX…): just swallow the rest of the gesture.
-        case aborted
-    }
-
     let window: WindowInfo
-    var phase = Phase.dragging
-    var mouseDown = true
-    var axResolved = false
-    var axWindow: AXUIElement?
-    var grabLocal: CGPoint
+    let grabLocal: CGPoint
     var cursor: CGPoint
-    /// Top-left corner of the rigid frame (where the window would be without deformation).
     var origin: CGPoint
-    // Advance the spring immediately, even when the first texture is still in flight.
-    var pendingModel: WobblyModel?
-    var lastMotionTime: CFTimeInterval?
-    var releaseTimeout: Task<Void, Never>?
-    var deformer: WindowDeformer?
-    var background: Task<[Backdrop]?, Never>?
-    var sources: [Backdrop] = []
-    var covered = CGRect.null
-    var nativeFrame: CGRect?
-    var attachedAt: CFTimeInterval = 0
-    var needsActivationCapture = false
-    var validatedAnchor: CGPoint?
+    var mouseDown = true
     var releasedAt: CFTimeInterval = 0
     var firstMotion: CFTimeInterval?
-    var drawShadow = true
-    var overlayShadow = false
-    /// Mouse-less effects (maximize, resize): they create their deformer once the capture arrives.
-    var makeEffect: ((CGSize) -> WindowDeformer)?
-    var tiles: (x: Int, y: Int)?
-    /// Shadow of the capture on screen: the native one, which depends on whether the window was active.
+    var pendingModel: WobblyModel?
+    var lastMotionTime: CFTimeInterval?
+    var deformer: WindowDeformer?
+    var model: WobblyModel? { deformer as? WobblyModel }
+    var captureTask: Task<Void, Never>?
     var startLive: Task<Void, Never>?
     var live: LiveCapture?
-    var shadow: ShadowInsets?
+    var tiles: (x: Int, y: Int)?
+    var effect = false
+    var observedMotion = false
+    var lastSample: CFTimeInterval = 0
+    // Only the explicit drag-anywhere shortcut writes window positions.
+    var shortcut = false
+    var axWindow: AXUIElement?
+    let mover = CoalescingMover()
+    var captureFailed = false
+    var submittedFrames = 0
+    var shortcutPoint: CGPoint?
+    var releaseCommitted = false
+    var deferredClick: CGEvent?
+    var motionUntil: CFTimeInterval = 0
+
+    enum Sample: Equatable { case end, pause, wait, capture, draw }
+
+    // Validate observed window motion independently of the GPU. Resizing,
+    // disappearing windows and layout changes invalidate the old texture.
+    func sample(_ frame: CGRect?, at now: CFTimeInterval) -> Sample {
+        guard let frame, WindowHandoff.sameSize(frame, window.frame) else { return .end }
+        if effect || releaseCommitted {
+            return hypot(frame.minX - origin.x, frame.minY - origin.y) > 2 ? .end : .draw
+        }
+        let first = !observedMotion
+        if frame.origin != origin { follow(frame, at: now) }
+        if !mouseDown {
+            if !observedMotion { return now - releasedAt > 0.05 ? .end : .wait }
+            if now - releasedAt > 0.025 || now - lastSample > 0.015 {
+                releaseCommitted = true
+                (model ?? pendingModel)?.release(origin: SIMD2(origin))
+            }
+        }
+        if !observedMotion { return now > motionUntil ? .pause : .wait }
+        return first ? .capture : .draw
+    }
 
     init(window: WindowInfo, cursor: CGPoint) {
         self.window = window
@@ -75,38 +80,34 @@ final class DragSession {
     func takeModel(at time: CFTimeInterval) -> WobblyModel? {
         guard let model = pendingModel, mouseDown || time - releasedAt <= Self.flickGrace else { return nil }
         pendingModel = nil
-        releaseTimeout?.cancel()
-        releaseTimeout = nil
         return model
     }
 
     static let flickGrace: TimeInterval = 0.12
 
-    var model: WobblyModel? { makeEffect == nil ? deformer as? WobblyModel : nil }
+    func follow(_ frame: CGRect, at time: CFTimeInterval) {
+        let point = CGPoint(x: frame.minX + grabLocal.x, y: frame.minY + grabLocal.y)
+        if frame.origin != origin { observedMotion = true }
+        trackMotion(to: point, at: time)
+        lastSample = time
+    }
 
-    var isAborted: Bool {
-        if case .aborted = phase { return true }
-        return false
+    func release(at time: CFTimeInterval) {
+        mouseDown = false
+        releasedAt = time
+        startLive?.cancel()
+        live = nil
     }
 }
 
-/// The native window remains on its display. Composite the live region behind
-/// it and the animated surface together until the drop is committed.
 @MainActor
 final class WobblyController: NSObject {
-    /// Tags the clicks we replay ourselves so the tap lets them through.
-    private static let replayMarker: Int64 = 0x574F_4242
-    /// Window edge strip macOS uses for resizing: clicks there are never hijacked.
-    private static let resizeBorder: CGFloat = 5
-
-    /// Title bar click held back until we know whether it's a drag or a plain click.
-    private struct PendingClick {
-        let window: WindowInfo
+    private struct Press {
+        let info: WindowInfo
         let point: CGPoint
-        let axWindow: AXUIElement
-        let downEvent: CGEvent
-        var regrab: DragSession? = nil
     }
+    private var press: Press?
+    private var drainShortcut = false
 
     /// Window under a click we let through, in case it turns out to be a resize.
     private struct ResizeWatch {
@@ -117,26 +118,15 @@ final class WobblyController: NSObject {
     private let settings: Settings
     private let renderer: MeshRenderer
     private let capture = WindowCapture()
-    private let mover = CoalescingMover()
     private let windowObserver = WindowObserver()
     private var overlays: [OverlayWindow] = []
     private var session: DragSession?
-    private var pendingClick: PendingClick?
-    private var hoverPoint: CGPoint?
-    private var hoverTimer: DispatchSourceTimer?
-    private var probe: AXBridge.TitleProbe?
-    private var drainDrag = false
-    private var pendingInputMS: Double?
     private(set) var lastInputMS: Double?
     private(set) var lastFrameMS: Double?
-    private var lastMeasuredMotion: CFTimeInterval = 0
     private var resizeWatch: ResizeWatch?
     private var displayLink: CADisplayLink?
     private weak var linkScreen: NSScreen?
-    /// Polls the real window during the final drop (see `watchRealWindow`).
-    private var watcher: DispatchSourceTimer?
     private var lastTick: CFTimeInterval = 0
-    private var precapture: (windowID: CGWindowID, startedAt: CFTimeInterval, task: Task<CapturedFrame?, Never>)?
     private var pendingZoom: (element: AXUIElement, pid: pid_t)?
     private var zoomTimer: Timer?
     private var maximizedWindows: Set<CGWindowID> = []
@@ -153,7 +143,6 @@ final class WobblyController: NSObject {
             NSWorkspace.shared.notificationCenter.addObserver(
                 self, selector: #selector(suspendEffects), name: name, object: nil)
         }
-        windowObserver.onMove = { [weak self] element, pid in self?.windowMoved(element, pid: pid) }
         windowObserver.onResize = { [weak self] element, pid in self?.windowResized(element, pid: pid) }
         windowObserver.onWindowCreated = { [weak self] in self?.refreshCaptureContent() }
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
@@ -168,309 +157,153 @@ final class WobblyController: NSObject {
         prepareOverlays()
     }
 
-    /// Keeps the capture's window list current so a drag never has to wait for it. Skipped mid-gesture:
-    /// raising the grabbed window activates its app, and the refresh would compete with that capture.
     @objc private func refreshCaptureContent() {
-        invalidateProbe()
-        guard session == nil, pendingClick == nil else { return }
+        guard session == nil, press == nil else { return }
         Task { await capture.refreshContent() }
     }
 
-    // Debounce movement. A continuous sweep should do no window enumeration or AX work.
-    private func prepareTitleHit(_ point: CGPoint) {
-        guard session == nil, pendingClick == nil else { return }
-        hoverPoint = point
-        if hoverTimer == nil {
-            let timer = DispatchSource.makeTimerSource(queue: .main)
-            timer.setEventHandler { [weak self] in
-                guard let self, let point = self.hoverPoint, self.session == nil, self.pendingClick == nil,
-                      self.settings.enabled, self.settings.titleBarDrag,
-                      let info = WindowLocator.window(at: point),
-                      point.y - info.frame.minY <= 120 else { return }
-                self.probe = AXBridge.TitleProbe(info, at: point)
-            }
-            timer.resume()
-            hoverTimer = timer
-        }
-        hoverTimer?.schedule(deadline: .now() + .milliseconds(20), leeway: .milliseconds(4))
-    }
-
-    private func invalidateProbe() {
-        hoverPoint = nil
-        probe = nil
-    }
-
-    /// Returns true if the event should be swallowed.
+    // Ordinary clicks, drags and releases always pass through, even on capture
+    // failure. Only an explicit drag-anywhere shortcut owns its mouse sequence.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
-        if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
+        let time = Double(event.timestamp) * 1e-9
         switch type {
-        case .mouseMoved:
-            prepareTitleHit(event.location)
-            return false
         case .leftMouseDown:
-            defer { invalidateProbe() }
-            drainDrag = false
-            let start = CACurrentMediaTime()
+            cancelAll()
+            drainShortcut = false
+            guard settings.enabled else { return false }
+            let point = event.location
             let windows = WindowList()
-            let consumed = mouseDown(event, windows: windows)
-            if consumed { pendingInputMS = (CACurrentMediaTime() - start) * 1000 }
-            resizeWatch = consumed ? nil : watchForResize(at: event.location, windows: windows)
-            return consumed
-        case .leftMouseDragged:
-            if drainDrag { return true }
-            return mouseDragged(to: event.location, time: Double(event.timestamp) * 1e-9)
-        case .leftMouseUp:
-            if drainDrag {
-                drainDrag = false
+            let flags = event.flags
+            if settings.modifier.matches(flags),
+               let info = WindowLocator.mouseTarget(event, in: windows) {
+                let drag = begin(info, at: point)
+                drag.shortcut = true
+                resolveShortcut(drag)
                 return true
             }
-            let consumed = mouseUp(event)
-            if !consumed { checkForResize(endingAt: event.location) }
-            return consumed
-        case .flagsChanged:
-            flagsChanged(event.flags)
+            // Plain title-bar input is always observational.
+            if settings.titleBarDrag, WindowHandoff.permitsTitleDrag(flags),
+               let info = WindowLocator.mouseTarget(event, in: windows),
+               WindowHandoff.isCandidate(point, in: info.frame) {
+                // Control-click can open a context menu before a native drag.
+                // Own Fn-Control only on a validated, noninteractive title hit.
+                if WindowHandoff.isLayoutChord(flags),
+                   let ax = AXBridge.titleBarCandidate(info, at: point), let down = event.copy() {
+                    let drag = begin(info, at: point)
+                    drag.shortcut = true
+                    drag.axWindow = ax
+                    drag.deferredClick = down
+                    return true
+                }
+                press = Press(info: info, point: point)
+                if settings.resizeEffect { resizeWatch = ResizeWatch(window: info, point: point) }
+            } else {
+                resizeWatch = watchForResize(at: point, windows: windows)
+            }
             return false
+        case .leftMouseDragged:
+            if drainShortcut { return true }
+            if let down = press {
+                guard hypot(event.location.x - down.point.x, event.location.y - down.point.y) >= 1 else { return false }
+                press = nil
+                let drag = begin(down.info, at: down.point)
+                drag.firstMotion = time
+                startDisplayLink(near: event.location)
+            }
+            guard let drag = session, drag.mouseDown else { return false }
+            if drag.firstMotion == nil {
+                if drag.deferredClick != nil, let ax = drag.axWindow {
+                    let pid = drag.window.pid
+                    AXBridge.queue(for: pid).async { AXBridge.raise(ax, pid: pid) }
+                    drag.deferredClick = nil
+                }
+                drag.firstMotion = time
+            }
+            if drag.shortcut {
+                moveShortcut(drag, to: event.location)
+                return true
+            }
+            drag.motionUntil = CACurrentMediaTime() + 0.05
+            if displayLink == nil { startDisplayLink(near: event.location) }
+            return false
+        case .leftMouseUp:
+            press = nil
+            if drainShortcut { drainShortcut = false; return true }
+            let shortcut = session?.shortcut == true && session?.mouseDown == true
+            if let drag = session, drag.mouseDown {
+                if let down = drag.deferredClick, let up = event.copy() {
+                    for click in [down, up] {
+                        click.setIntegerValueField(.eventSourceUserData, value: EventTap.replayMarker)
+                        click.post(tap: .cgSessionEventTap)
+                    }
+                } else if shortcut { moveShortcut(drag, to: event.location) }
+                drag.release(at: CACurrentMediaTime())
+                if shortcut && drag.axWindow == nil { return true }
+                if drag.firstMotion == nil || drag.captureFailed {
+                    tearDown()
+                } else {
+                    startDisplayLink(near: event.location)
+                }
+            }
+            if !shortcut { checkForResize(endingAt: event.location) }
+            return shortcut
         case .keyDown:
-            if (session != nil || pendingClick != nil),
-               WindowHandoff.isLayoutCommand(event.flags, keyCode: event.getIntegerValueField(.keyboardEventKeycode)) {
-                drainDrag = session?.mouseDown == true || pendingClick != nil
+            if WindowHandoff.isLayoutCommand(event.flags, keyCode: event.getIntegerValueField(.keyboardEventKeycode)) {
                 cancelAll()
             }
             return false
-        default:
-            return false
+        default: return false
         }
     }
 
-    /// Ends any running animation and leaves the real window where it belongs.
     func cancelAll() {
-        invalidateProbe()
+        if let drag = session, drag.shortcut && drag.mouseDown { drainShortcut = true }
+        press = nil
         zoomTimer?.invalidate()
         pendingZoom = nil
-        precapture?.task.cancel()
-        precapture = nil
-        pendingClick = nil
         resizeWatch = nil
-        if let session { finishImmediately(session) }
+        if session != nil { tearDown() }
     }
 
-    // MARK: - Mouse
-
-    private func mouseDown(_ event: CGEvent, windows: WindowList) -> Bool {
-        guard settings.enabled else { return false }
-        let point = event.location
-        let usesModifier = settings.modifier.matches(event.flags)
-        let plainClick = WindowHandoff.permitsTitleDrag(event.flags)
-        guard usesModifier || (settings.titleBarDrag && plainClick) else { return false }
-
-        if let current = session {
-            let frame = CGRect(origin: current.origin, size: current.window.frame.size)
-            // Wait for motion before reusing a validated grip. Plain clicks still replay.
-            if plainClick, case .settling = current.phase, current.model != nil,
-               let ax = current.axWindow, frame.contains(point),
-               WindowHandoff.canRegrab(anchor: current.validatedAnchor,
-                   local: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY),
-                   elapsed: CACurrentMediaTime() - current.releasedAt),
-               NSWorkspace.shared.frontmostApplication?.processIdentifier == current.window.pid,
-               let down = event.copy() {
-                let info = WindowInfo(id: current.window.id, pid: current.window.pid, frame: frame)
-                pendingClick = PendingClick(window: info, point: point, axWindow: ax, downEvent: down, regrab: current)
-                return true
-            }
-            if usesModifier, case .settling = current.phase, let model = current.model {
-                if frame.contains(point) {
-                    current.firstMotion = nil
-                    current.validatedAnchor = nil
-                    current.phase = .dragging
-                    current.mouseDown = true
-                    current.cursor = point
-                    current.grabLocal = CGPoint(x: point.x - current.origin.x, y: point.y - current.origin.y)
-                    model.grab(at: SIMD2(point))
-                    return true
-                }
-            }
-            // The real window is covered: if the click lands where it appears, put it back now so it gets the click.
-            if frame.contains(point) || current.covered.contains(point) { finishImmediately(current) }
-        }
-
-        guard let info = WindowLocator.mouseTarget(event, in: windows) else { return false }
-        if usesModifier {
-            beginSession(info, at: point)
-            return true
-        }
-
-        // Without the shortcut: only the draggable area of the title bar, away from the resize edges.
-        // The click is held back until we see whether the mouse moves; if it doesn't, it is replayed untouched.
-        let local = CGPoint(x: point.x - info.frame.minX, y: point.y - info.frame.minY)
-        guard local.y >= Self.resizeBorder, local.y <= 120,
-              local.x >= Self.resizeBorder, info.frame.width - local.x >= Self.resizeBorder else { return false }
-        guard let axWindow = AXBridge.titleBarCandidate(info, at: point, probe: probe),
-              let downEvent = event.copy() else { return false }
-        prefetch(info)
-        pendingClick = PendingClick(window: info, point: point, axWindow: axWindow, downEvent: downEvent)
-        return true
-    }
-
-    private func mouseDragged(to point: CGPoint, time: CFTimeInterval) -> Bool {
-        if let pending = pendingClick {
-            guard hypot(point.x - pending.point.x, point.y - pending.point.y) >= 2 else { return true }
-            pendingClick = nil
-            if let current = pending.regrab, current === session, case .settling = current.phase,
-               let model = current.model {
-                current.phase = .dragging
-                current.firstMotion = nil
-                current.mouseDown = true
-                current.grabLocal = CGPoint(x: pending.point.x - current.origin.x, y: pending.point.y - current.origin.y)
-                model.grab(at: SIMD2(pending.point))
-            } else {
-                beginSession(pending.window, at: pending.point, candidate: pending.axWindow)
-            }
-        }
-
-        guard let session, session.mouseDown else { return false }
-        if session.firstMotion == nil {
-            lastInputMS = pendingInputMS
-            session.firstMotion = time
-            lastFrameMS = nil
-            if session.deformer != nil { measurePresentation(session) }
-        }
-        guard !session.isAborted else { return true }
-        session.trackMotion(to: point, at: time)
-        if session.model == nil, let axWindow = session.axWindow {
-            // No capture yet: move the real window rigidly.
-            mover.move(axWindow, to: safeTarget(session))
-        }
-        return true
-    }
-
-    private func mouseUp(_ event: CGEvent) -> Bool {
-        if let pending = pendingClick {
-            pendingClick = nil
-            if let current = pending.regrab, current === session { finishImmediately(current) }
-            precapture?.task.cancel()
-            precapture = nil
-            replayClick(down: pending.downEvent, up: event)
-            return true
-        }
-
-        guard let session, session.mouseDown else { return false }
-        let point = event.location
-        session.mouseDown = false
-        session.releasedAt = CACurrentMediaTime()
-        session.startLive?.cancel()
-        if session.isAborted {
-            self.session = nil
-            return true
-        }
-
-        session.trackMotion(to: point, at: Double(event.timestamp) * 1e-9)
-        session.origin = finalOrigin(for: session, cursor: point)
-        session.phase = .settling
-        if session.live?.hasDeliveredFrame == false { session.live = nil }
-        if let model = session.model {
-            model.release(origin: SIMD2(session.origin))
-        } else {
-            if let axWindow = session.axWindow { mover.move(axWindow, to: session.origin) }
-            session.pendingModel?.release(origin: SIMD2(session.origin))
-            if session.pendingModel != nil, session.firstMotion != nil {
-                // Commit the drop now. Let only this drag's in-flight capture finish the wobble.
-                session.releaseTimeout = Task { [weak self, weak session] in
-                    do { try await Task.sleep(for: .seconds(DragSession.flickGrace)) } catch { return }
-                    guard let self, let session, self.session === session, session.deformer == nil else { return }
-                    session.pendingModel = nil
-                    if session.axResolved { self.tearDown() }
-                }
-            } else if session.axResolved { tearDown() }
-        }
-        // If AX hasn't answered yet, `axResolved` will place the window when it does.
-        return true
-    }
-
-    /// Replays mouse down and up in order; the original `clickState` preserves double clicks.
-    private func replayClick(down: CGEvent, up: CGEvent) {
-        guard let up = up.copy() else { return }
-        for event in [down, up] {
-            event.setIntegerValueField(.eventSourceUserData, value: Self.replayMarker)
-            event.post(tap: .cgSessionEventTap)
-        }
-    }
-
-    private func flagsChanged(_ flags: CGEventFlags) {
-        guard settings.enabled, session == nil, pendingClick == nil, settings.modifier.matches(flags),
-              let cursor = CGEvent(source: nil)?.location,
-              let info = WindowLocator.window(at: cursor) else { return }
-        // Capture as soon as the modifier is pressed so the texture is ready by the time the user clicks.
-        prefetch(info)
-    }
-
-    private func prefetch(_ info: WindowInfo) {
-        if let precapture, precapture.windowID == info.id, CACurrentMediaTime() - precapture.startedAt < 1 { return }
-        precapture?.task.cancel()
-        let task = Task(priority: .userInitiated) { try? await capture.capture(info, shadow: settings.shadow) }
-        let started = CACurrentMediaTime()
-        precapture = (info.id, started, task)
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            if self?.precapture?.startedAt == started { self?.precapture = nil }
-        }
-    }
-
-    private func beginSession(_ info: WindowInfo, at point: CGPoint, candidate: AXUIElement? = nil) {
-        if let previous = self.session { finishImmediately(previous, wait: false) }
-        let session = DragSession(window: info, cursor: point)
-        self.session = session
-        session.background = Task { [capture] in try? await capture.backdrop(for: info) }
-        let spring = WobblyModel(size: SIMD2(Float(info.frame.width), Float(info.frame.height)),
+    private func begin(_ info: WindowInfo, at point: CGPoint) -> DragSession {
+        let drag = DragSession(window: info, cursor: point)
+        let model = WobblyModel(size: SIMD2(Float(info.frame.width), Float(info.frame.height)),
                                  origin: SIMD2(info.frame.origin), settings: settings.physics)
-        spring.grab(at: SIMD2(point))
-        session.pendingModel = spring
-        session.needsActivationCapture = NSWorkspace.shared.frontmostApplication?.processIdentifier != info.pid
-        if let candidate {
-            // The title-bar hit already checked the ID and fullscreen state. Make the
-            // very first mouseDragged eligible for a real move before capture returns.
-            session.validatedAnchor = session.grabLocal
-            session.axWindow = candidate
-            session.axResolved = true
-            // For an already active app, enqueue the first move before raising.
-            if session.needsActivationCapture {
-                AXBridge.queue(for: info.pid).async { AXBridge.raise(candidate, pid: info.pid) }
-            } else {
-                let pid = info.pid
-                Task { [weak self, weak session] in
-                    guard let self, let session, self.session === session else { return }
-                    AXBridge.queue(for: pid).async { AXBridge.raise(candidate, pid: pid) }
-                }
-            }
-            if session.needsActivationCapture { recaptureAfterRaise(session) }
-        } else {
-            resolveAXWindow(for: session, hitPoint: point)
-        }
+        model.grab(at: SIMD2(point))
+        drag.pendingModel = model
+        session = drag
+        lastInputMS = nil
+        lastFrameMS = nil
+        return drag
+    }
 
-        guard let precapture, precapture.windowID == info.id, CACurrentMediaTime() - precapture.startedAt < 3 else {
-            startCapture(for: session)
-            return
-        }
-        self.precapture = nil
-        let task = precapture.task
-        Task {
-            let cached = await task.value
-            guard self.session === session, session.pendingModel != nil else { return }
-            if let frame = cached, frame.pointSize == info.frame.size {
-                await attach(frame, to: session)
-            } else {
-                startCapture(for: session)
+    private func resolveShortcut(_ drag: DragSession) {
+        let info = drag.window
+        let point = drag.cursor
+        AXBridge.queue(for: info.pid).async { [weak self] in
+            let match = AXBridge.findWindow(info, hitPoint: point)
+            let valid = match.flatMap { AXBridge.windowID(of: $0) == info.id && !AXBridge.isFullScreen($0) ? $0 : nil }
+            Task { @MainActor in
+                guard let self, self.session === drag else { return }
+                guard let valid else { self.cancelAll(); return }
+                drag.axWindow = valid
+                AXBridge.queue(for: info.pid).async { AXBridge.raise(valid, pid: info.pid) }
+                if drag.firstMotion != nil {
+                    self.moveShortcut(drag, to: drag.shortcutPoint ?? point)
+                } else if !drag.mouseDown { self.tearDown() }
             }
         }
     }
 
-    private func finalOrigin(for session: DragSession, cursor: CGPoint) -> CGPoint {
-        var origin = CGPoint(x: (cursor.x - session.grabLocal.x).rounded(), y: (cursor.y - session.grabLocal.y).rounded())
-        // macOS won't let the title bar end up under the menu bar; mirror that to avoid a jump at the end.
-        if let screen = NSScreen.containing(cgPoint: cursor) {
-            origin.y = max(origin.y, screen.cgFrame.minY + screen.menuBarHeight)
-        }
-        return WindowHandoff.safeOrigin(CGRect(origin: origin, size: session.window.frame.size),
-                                        cursor: cursor, screens: NSScreen.screens.map(\.cgVisibleFrame))
+    private func moveShortcut(_ drag: DragSession, to point: CGPoint) {
+        drag.shortcutPoint = point
+        guard let ax = drag.axWindow, drag.firstMotion != nil else { return }
+        let desired = CGPoint(x: point.x - drag.grabLocal.x, y: point.y - drag.grabLocal.y)
+        let safe = WindowHandoff.safeOrigin(CGRect(origin: desired, size: drag.window.frame.size),
+                                            cursor: point, screens: NSScreen.screens.map(\.cgVisibleFrame))
+        drag.mover.move(ax, to: safe)
+        drag.motionUntil = CACurrentMediaTime() + 0.08
+        startDisplayLink(near: point)
     }
 
     // MARK: - Maximize and resize effects
@@ -502,39 +335,15 @@ final class WobblyController: NSObject {
         let pickup = SIMD2<Float>(Float(watch.point.x - old.minX), Float(watch.point.y - old.minY))
         let travel = SIMD2<Float>(Float(endPoint.x - watch.point.x), Float(endPoint.y - watch.point.y))
         let physics = settings.physics
-        AXBridge.queue(for: info.pid).async { [weak self] in
-            guard let axWindow = AXBridge.findWindow(info, hitPoint: endPoint) else { return }
-            Task { @MainActor in
-                // GNOME uses 20×20 tiles for this effect.
-                self?.startEffect(info, axWindow: axWindow, tiles: (20, 20)) { size in
-                    ResizeBounce(size: SIMD2(Float(size.width), Float(size.height)), origin: SIMD2(info.frame.origin),
-                                 edges: edges, pickup: pickup, pointerTravel: travel, settings: physics)
-                }
-            }
+        startEffect(info, tiles: (20, 20)) { size in
+            ResizeBounce(size: SIMD2(Float(size.width), Float(size.height)), origin: SIMD2(info.frame.origin),
+                         edges: edges, pickup: pickup, pointerTravel: travel, settings: physics)
         }
-    }
-
-    // An external move owns the new position. Restoring to session.origin here would undo it.
-    private func windowMoved(_ element: AXUIElement, pid: pid_t) {
-        invalidateProbe()
-        guard let session, session.window.pid == pid, let ax = session.axWindow, CFEqual(element, ax),
-              let native = session.nativeFrame else { return }
-        switch session.phase {
-        case .dragging, .settling: break
-        default: return
-        }
-        guard WindowHandoff.externalMove(from: native, to: WindowLocator.frame(of: session.window.id),
-                                         covered: session.covered, elapsed: CACurrentMediaTime() - session.attachedAt)
-        else { return }
-        drainDrag = session.mouseDown || pendingClick?.regrab === session
-        if pendingClick?.regrab === session { pendingClick = nil }
-        tearDown()
     }
 
     /// Called by the AX observer when a window of the active app changes size. With no mouse button
     /// pressed it's a programmatic change (zoom, Fill, Rectangle…); wait for the animation to finish.
     private func windowResized(_ element: AXUIElement, pid: pid_t) {
-        invalidateProbe()
         guard settings.enabled, settings.maximizeEffect, NSEvent.pressedMouseButtons == 0 else { return }
         pendingZoom = (element, pid)
         zoomTimer?.invalidate()
@@ -569,14 +378,14 @@ final class WobblyController: NSObject {
         if maximized {
             maximizedWindows.insert(info.id)
             // GNOME forces 10×10 tiles when maximizing.
-            startEffect(info, axWindow: element, tiles: (10, 10)) { size in
+            startEffect(info, tiles: (10, 10)) { size in
                 let model = WobblyModel(size: SIMD2(Float(size.width), Float(size.height)), origin: origin, settings: physics)
                 model.maximize()
                 return model
             }
         } else {
             maximizedWindows.remove(info.id)
-            startEffect(info, axWindow: element, tiles: nil) { size in
+            startEffect(info, tiles: nil) { size in
                 let model = WobblyModel(size: SIMD2(Float(size.width), Float(size.height)), origin: origin, settings: physics)
                 model.unmaximize()
                 return model
@@ -584,161 +393,56 @@ final class WobblyController: NSObject {
         }
     }
 
-    private func startEffect(_ info: WindowInfo, axWindow: AXUIElement, tiles: (x: Int, y: Int)?,
-                             make: @escaping (CGSize) -> WindowDeformer) {
-        guard session == nil else { return }
-        let session = DragSession(window: info, cursor: CGPoint(x: info.frame.midX, y: info.frame.midY))
-        session.mouseDown = false
-        session.phase = .settling
-        session.axWindow = axWindow
-        session.axResolved = true
-        session.background = Task { [capture] in try? await capture.backdrop(for: info) }
-        session.makeEffect = make
-        session.tiles = tiles
-        self.session = session
-        startCapture(for: session)
+    private func startEffect(_ info: WindowInfo, tiles: (x: Int, y: Int)?, make: (CGSize) -> WindowDeformer) {
+        guard session == nil, press == nil, settings.enabled else { return }
+        let drag = DragSession(window: info, cursor: info.frame.origin)
+        drag.mouseDown = false
+        drag.effect = true
+        drag.tiles = tiles
+        drag.deformer = make(info.frame.size)
+        session = drag
+        startCapture(drag)
     }
 
-    // MARK: - Capture and AX
-
-    private func resolveAXWindow(for session: DragSession, hitPoint: CGPoint) {
-        let info = session.window
-        AXBridge.queue(for: info.pid).async { [weak self] in
-            let axWindow = AXBridge.findWindow(info, hitPoint: hitPoint)
-            let fullScreen = axWindow.map(AXBridge.isFullScreen) ?? false
-            if let axWindow, !fullScreen { AXBridge.raise(axWindow, pid: info.pid) }
-            Task { @MainActor in
-                self?.axResolved(session, axWindow: fullScreen ? nil : axWindow)
-            }
-        }
-    }
-
-    private func axResolved(_ session: DragSession, axWindow: AXUIElement?) {
-        guard self.session === session else { return }
-        session.axResolved = true
-        session.axWindow = axWindow
-        guard let axWindow else {
-            abort(session)
-            return
-        }
-        if session.deformer == nil {
-            mover.move(axWindow, to: session.origin)
-            if !session.mouseDown && session.pendingModel == nil { self.tearDown() }
-        }
-        if self.session === session, session.needsActivationCapture { recaptureAfterRaise(session) }
-    }
-
-    /// The first capture is taken before raising the window: a background window has the inactive look there
-    /// (smaller shadow, grey title bar) but comes back active at the end, which shows as a jump. Capture again
-    /// once the activation has landed and swap it in if the shadow changed.
-    private func recaptureAfterRaise(_ session: DragSession) {
-        Task {
-            for delay in [0.15, 0.25] {
-                try? await Task.sleep(for: .seconds(delay))
-                guard self.session === session, !session.isAborted, session.live?.hasDeliveredFrame != true,
-                      let frame = try? await capture.capture(session.window, shadow: settings.shadow), self.session === session,
-                      session.live?.hasDeliveredFrame != true else { return }
-                if session.deformer == nil {
-                    await attach(frame, to: session)
-                    return
-                }
-                switch session.phase {
-                case .dragging, .settling: break
-                default: return
-                }
-                guard frame.pointSize == session.window.frame.size,
-                      session.shadow.map(frame.shadow.differs(from:)) ?? false else { continue }
-                if renderer.setFrame(frame) { session.shadow = frame.shadow }
+    private func startCapture(_ drag: DragSession) {
+        guard drag.captureTask == nil else { return }
+        let mode = settings.captureMode
+        drag.tiles = drag.tiles ?? (settings.tilesX, settings.tilesY)
+        let shadow = settings.shadow
+        drag.captureTask = Task { [weak self, weak drag, capture] in
+            guard let drag else { return }
+            // Native shadows remain on screen. Never scan an image or retry
+            // with a second size on the path to the first drawable.
+            let frame = try? await capture.capture(drag.window, shadow: false)
+            guard !Task.isCancelled, let self, self.session === drag else { return }
+            let now = CACurrentMediaTime()
+            guard let frame, frame.pointSize == drag.window.frame.size,
+                  drag.effect || drag.mouseDown || now - drag.releasedAt <= DragSession.flickGrace,
+                  self.renderer.setFrame(frame) else {
+                drag.captureFailed = true
+                if drag.shortcut && drag.mouseDown { return }
+                self.tearDown()
                 return
             }
-        }
-    }
-
-    private func startCapture(for session: DragSession) {
-        Task {
-            do {
-                let frame = try await capture.capture(session.window, shadow: settings.shadow)
-                await attach(frame, to: session)
-            } catch {
-                // No Screen Recording permission (or the window can't be captured): fall back to a rigid drag.
-                NSLog("Wobbly: capture failed: \(error)")
-                if self.session === session, session.deformer == nil {
-                    session.background?.cancel()
-                    session.background = nil
-                    if session.makeEffect != nil { tearDown() }
+            if !drag.effect { drag.deformer = drag.takeModel(at: now) }
+            guard drag.deformer != nil else { self.tearDown(); return }
+            self.renderer.shadowOpacity = shadow ? 1 : 0
+            if let start = drag.firstMotion {
+                self.renderer.onPresented = { [weak self, weak drag] time in
+                    guard time >= start else { return }
+                    Task { @MainActor in
+                        guard let self, let drag, self.session === drag else { return }
+                        self.lastFrameMS = (time - start) * 1000
+                    }
                 }
             }
-        }
-    }
-
-    private func attach(_ frame: CapturedFrame, to session: DragSession) async {
-        guard self.session === session, session.deformer == nil else { return }
-        guard let sources = await session.background?.value else {
-            if self.session === session, session.makeEffect != nil { tearDown() }
-            return
-        }
-        guard self.session === session, session.deformer == nil else { return }
-        guard session.makeEffect != nil || (!session.isAborted && session.pendingModel != nil &&
-              (session.mouseDown || CACurrentMediaTime() - session.releasedAt <= DragSession.flickGrace)) else { return }
-        guard let native = WindowLocator.frame(of: session.window.id) else { tearDown(); return }
-        let screens = NSScreen.screens.map(\.cgFrame)
-        let bounds = WindowHandoff.cover(native: native, requested: session.origin)
-        guard renderer.setBackdrop(sources, covering: bounds, screens: screens), renderer.setFrame(frame) else {
-            renderer.clearScene()
-            session.background = nil
-            if session.makeEffect != nil { tearDown() }
-            return
-        }
-        session.sources = sources
-        session.background = nil
-        session.covered = bounds
-        session.nativeFrame = native
-        session.attachedAt = CACurrentMediaTime()
-        measurePresentation(session)
-        session.drawShadow = settings.shadow
-        if session.tiles == nil { session.tiles = (settings.tilesX, settings.tilesY) }
-        precapture = nil
-        session.shadow = frame.shadow
-
-        let deformer: WindowDeformer
-        if let make = session.makeEffect {
-            deformer = make(frame.pointSize)
-        } else {
-            let mode = settings.captureMode
-            if session.mouseDown && mode != .snapshot {
-                // Even constructing SCStream can block. Submit the first frame first and
-                // skip the entire stream setup on short flicks.
-                session.startLive = Task { [weak self, weak session] in
+            self.startDisplayLink(near: drag.cursor)
+            if !drag.effect && drag.mouseDown && mode != .snapshot {
+                drag.startLive = Task { [weak self, weak drag] in
                     do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-                    guard let self, let session, self.session === session, session.mouseDown,
-                          session.model != nil else { return }
-                    session.live = self.capture.liveCapture(for: frame, mode: mode)
+                    guard let self, let drag, self.session === drag, drag.mouseDown else { return }
+                    drag.live = self.capture.liveCapture(for: frame, mode: mode)
                 }
-            }
-            guard let model = session.takeModel(at: CACurrentMediaTime()) else { tearDown(); return }
-            deformer = model
-        }
-        session.deformer = deformer
-
-        session.overlayShadow = true
-        renderer.shadowOpacity = session.drawShadow ? 1 : 0
-        updateScene(session, deformer)
-        guard renderer.hasScene else { abort(session); return }
-        prepareOverlays()
-        overlays.forEach { $0.render() }
-        overlays.forEach { $0.show() }
-        startDisplayLink(near: session.cursor)
-    }
-
-    private func measurePresentation(_ session: DragSession) {
-        let start = session.firstMotion ?? 0
-        lastMeasuredMotion = start
-        renderer.onPresented = { [weak self, weak session] time in
-            guard time > 0, time >= start else { return }
-            Task { @MainActor in
-                guard let self, let session, self.session === session else { return }
-                guard start > 0, self.lastMeasuredMotion == start, self.lastFrameMS == nil else { return }
-                self.lastFrameMS = (time - start) * 1000
             }
         }
     }
@@ -749,172 +453,71 @@ final class WobblyController: NSObject {
         overlays.first?.warmUp()
     }
 
-    private func updateScene(_ session: DragSession, _ deformer: WindowDeformer) {
-        let tiles = session.tiles ?? (settings.tilesX, settings.tilesY)
-        renderer.update(from: deformer, tilesX: tiles.x, tilesY: tiles.y)
-    }
-
-    // MARK: - Animation
-
     @objc private func tick(_ link: CADisplayLink) {
-        let now = link.timestamp
-        let dt = lastTick == 0 ? 1.0 / 120.0 : now - lastTick
+        let now = CACurrentMediaTime()
+        let dt = lastTick == 0 ? 1.0 / Double(max(60, linkScreen?.maximumFramesPerSecond ?? 60)) : now - lastTick
         lastTick = now
-
-        guard let session, let deformer = session.deformer else {
-            stopDisplayLink()
+        guard let drag = session else { stopDisplayLink(); return }
+        if drag.mouseDown && !drag.shortcut && NSEvent.pressedMouseButtons & 1 == 0 {
+            drag.release(at: now)
+        }
+        // Query only the target ID, at most once per display refresh. No AX
+        // dependency and no position writes on ordinary native title drags.
+        switch drag.sample(WindowLocator.frame(of: drag.window.id), at: now) {
+        case .end: tearDown(); return
+        case .pause: stopDisplayLink(); return
+        case .wait: return
+        case .capture:
+            resizeWatch = nil
+            lastInputMS = drag.firstMotion.map { max(0, now - $0) * 1000 }
+            startCapture(drag)
+        case .draw: break
+        }
+        if linkScreen?.cgFrame.contains(drag.cursor) == false { startDisplayLink(near: drag.cursor) }
+        if drag.captureFailed {
+            if drag.mouseDown { stopDisplayLink() } else { tearDown() }
             return
         }
-
-        switch session.phase {
-        case .dragging, .settling:
-            if session.mouseDown, linkScreen?.cgFrame.contains(session.cursor) == false {
-                startDisplayLink(near: session.cursor)
-            }
-            if let frame = session.live?.take(), renderer.setFrame(frame) {
-                session.shadow = frame.shadow
-            }
-            var changed = false
-            for source in session.sources where source.update() { changed = true }
-            if changed {
-                _ = renderer.setBackdrop(session.sources, covering: session.covered, screens: overlays.map(\.screenRect))
-            }
-            deformer.step(Float(dt))
-            if case .settling = session.phase, deformer.isSettled {
-                deformer.snapToRest()
-                beginRestore(session)
-            }
-        case .restoring(let deadline):
-            // Normally the watcher started in `beginRestore` gets here first, as soon as the window is back.
-            if now > deadline { realWindowRestored(session) }
-        case .closing(let ticksLeft):
-            if ticksLeft == 1 {
-                renderer.clearScene()
-            } else if ticksLeft <= 0 {
-                tearDown()
-                return
-            }
-            session.phase = .closing(ticksLeft: ticksLeft - 1)
-        case .aborted:
-            break
+        guard let deformer = drag.deformer, let tiles = drag.tiles else {
+            if !drag.mouseDown && now - drag.releasedAt > DragSession.flickGrace { tearDown() }
+            return
         }
-
-        renderer.shadowOpacity = session.overlayShadow && session.drawShadow ? 1 : 0
-        if renderer.hasScene { updateScene(session, deformer) }
+        if let frame = drag.live?.take() { _ = renderer.setFrame(frame) }
+        deformer.step(Float(dt))
+        if deformer.isSettled { tearDown(); return }
+        let wasVisible = renderer.hasScene
+        renderer.update(from: deformer, tilesX: tiles.x, tilesY: tiles.y)
+        guard renderer.hasScene else { return }
         overlays.forEach { $0.render() }
-    }
-
-    private func beginRestore(_ session: DragSession) {
-        session.live = nil
-        session.phase = .restoring(deadline: CACurrentMediaTime() + 0.5)
-        let target = safeTarget(session)
-        if let axWindow = session.axWindow {
-            AXBridge.queue(for: axWindow).async { AXBridge.setPosition(axWindow, target) }
+        drag.submittedFrames += 1
+        if !wasVisible { overlays.forEach { $0.show() } }
+        if drag.mouseDown, !drag.shortcut, now > drag.motionUntil, let model = drag.model, !model.movement,
+           now - drag.lastSample > 0.15, model.maxDisplacement < 0.3 {
+            // The shader is transparent at rest. Retain the texture so a
+            // resumed drag needs neither another capture nor another stream.
+            stopDisplayLink()
         }
-        let rest = CGRect(origin: target, size: session.window.frame.size)
-        watchRealWindow(session, timeout: 0.5, until: { Self.offset($0, from: rest) <= 8 }) { [weak self] in
-            self?.realWindowRestored(session)
-        }
-    }
-
-    private func realWindowRestored(_ session: DragSession) {
-        guard self.session === session, case .restoring = session.phase else { return }
-        renderer.clearBackdrop()
-        session.sources.removeAll()
-        session.covered = .null
-        setOverlayShadow(false, session)
-        session.phase = .closing(ticksLeft: 2)
-    }
-
-    /// The real window moves 1-2 frames after the AX call returns (whenever its app commits), so neither waiting
-    /// for the call nor checking once per frame catches the frame WindowServer shows the move in: one shadow
-    /// would be missing, or both drawn, for a frame or two. Polling every few milliseconds while it happens, and
-    /// switching shadows right away, gets the overlay's change into that same frame.
-    private func watchRealWindow(_ session: DragSession, timeout: CFTimeInterval, until arrived: @escaping (CGRect?) -> Bool,
-                                 then action: @escaping () -> Void) {
-        watcher?.cancel()
-        let start = CACurrentMediaTime()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.session === session else {
-                    timer.cancel()
-                    return
-                }
-                guard arrived(WindowLocator.frame(of: session.window.id)) || CACurrentMediaTime() - start > timeout else { return }
-                timer.cancel()
-                self.watcher = nil
-                action()
-            }
-        }
-        watcher = timer
-        timer.resume()
-    }
-
-    private static func offset(_ frame: CGRect?, from reference: CGRect?) -> CGFloat {
-        guard let frame, let reference else { return .infinity }
-        return max(abs(frame.minX - reference.minX), abs(frame.minY - reference.minY))
-    }
-
-    /// Redraws right away instead of at the next tick: WindowServer is about to composite the frame the real
-    /// window moved in, and the overlay's change has to make it into that same frame.
-    private func setOverlayShadow(_ on: Bool, _ session: DragSession) {
-        session.overlayShadow = on
-        renderer.shadowOpacity = on && session.drawShadow ? 1 : 0
-        overlays.forEach { $0.render() }
-    }
-
-    private func abort(_ session: DragSession) {
-        if session.deformer != nil, let axWindow = session.axWindow {
-            let target = safeTarget(session)
-            AXBridge.queue(for: axWindow).async { AXBridge.setPosition(axWindow, target) }
-        }
-        session.phase = .aborted
-        session.deformer = nil
-        clearOverlays()
-        if !session.mouseDown { self.session = nil }
-    }
-
-    /// `wait` blocks until the window is back: needed when a click is about to land on it or the app is quitting.
-    /// Grabbing another window doesn't need it, and waiting there would freeze the event tap.
-    private func finishImmediately(_ session: DragSession, wait: Bool = true) {
-        if let axWindow = session.axWindow, !session.isAborted, session.deformer != nil || session.mouseDown {
-            let target = safeTarget(session)
-            let queue = AXBridge.queue(for: axWindow)
-            if wait {
-                queue.sync { AXBridge.setPosition(axWindow, target) }
-            } else {
-                queue.async { AXBridge.setPosition(axWindow, target) }
-            }
-        }
-        tearDown()
-    }
-
-    private func safeTarget(_ session: DragSession) -> CGPoint {
-        WindowHandoff.safeOrigin(CGRect(origin: session.origin, size: session.window.frame.size),
-                                 cursor: session.cursor, screens: NSScreen.screens.map(\.cgVisibleFrame))
     }
 
     private func tearDown() {
-        clearOverlays()
-        session = nil
-    }
-
-    private func clearOverlays() {
-        session?.background?.cancel()
-        session?.background = nil
-        session?.sources.removeAll()
-        session?.releaseTimeout?.cancel()
-        session?.pendingModel = nil
+        if let drag = session, !drag.effect, let input = lastInputMS {
+            // One aggregate result for local diagnostics. No window identity,
+            // cursor positions, content, or keystrokes are stored.
+            UserDefaults.standard.set(["motionMS": input, "firstFrameMS": lastFrameMS ?? -1,
+                                       "draws": Double(drag.submittedFrames)],
+                                      forKey: "lastDragMetrics")
+        }
+        session?.captureTask?.cancel()
         session?.startLive?.cancel()
         session?.live = nil
-        watcher?.cancel()
-        watcher = nil
+        session = nil
+        let visible = renderer.hasScene
         renderer.clearScene()
-        overlays.forEach {
-            $0.render()
-            $0.hide()
+        if visible {
+            overlays.forEach {
+                $0.render()
+                $0.hide()
+            }
         }
         stopDisplayLink()
     }

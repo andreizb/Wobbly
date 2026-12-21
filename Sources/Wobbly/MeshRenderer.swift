@@ -18,11 +18,13 @@ struct Uniforms {
     float2 uvScale;
     float2 uvOffset;
     float shadow;
+    float4 nativeFrame;
 };
 
 struct VOut {
     float4 position [[position]];
     float2 uv;
+    float2 globalPoint;
 };
 
 vertex VOut meshVertex(uint vid [[vertex_id]],
@@ -33,17 +35,30 @@ vertex VOut meshVertex(uint vid [[vertex_id]],
     VOut out;
     out.position = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
     out.uv = v.zw;
+    out.globalPoint = v.xy;
     return out;
 }
 
-// `uv` is relative to the window ([0, 1]² is the window, the rest its shadow); the texture holds both.
+// `uv` is relative to the window ([0, 1]² is the window, the rest is the shadow ring).
 fragment float4 windowFragment(VOut in [[stage_in]],
                                texture2d<float> texture [[texture(0)]],
                                constant Uniforms &u [[buffer(1)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float4 color = texture.sample(s, in.uv * u.uvScale + u.uvOffset);
     bool inShadow = any(in.uv < 0.0) || any(in.uv > 1.0);
-    return inShadow ? color * u.shadow : color;
+    if (!inShadow) {
+        // Reveal the original when deformation falls below a few points.
+        // This leaves the grip and a stationary window fully live.
+        float2 rest = u.nativeFrame.xy + in.uv * u.nativeFrame.zw;
+        return color * smoothstep(0.35, 3.0, length(in.globalPoint - rest));
+    }
+    // Keep the system shadow. Add only the part where the moving edge
+    // extends beyond it, without reading the desktop or scanning pixels.
+    float2 edge = (in.uv - clamp(in.uv, float2(0.0), float2(1.0))) * u.nativeFrame.zw;
+    float2 pos = in.globalPoint - u.nativeFrame.xy;
+    float2 nativeEdge = pos - clamp(pos, float2(0), u.nativeFrame.zw);
+    float alpha = 0.24 * exp(-length(edge) / 10.0) * smoothstep(0.0, 22.0, length(nativeEdge));
+    return float4(0.0, 0.0, 0.0, alpha * u.shadow);
 }
 """
 
@@ -53,20 +68,20 @@ private struct Uniforms {
     var uvScale: SIMD2<Float>
     var uvOffset: SIMD2<Float>
     var shadow: Float
+    var nativeFrame: SIMD4<Float>
 }
 
-/// Draws the window capture, native shadow included, onto the deformed mesh: the shadow sits on an outer
+/// Draws the capture on a deformed mesh. The shadow sits on an outer
 /// ring of the mesh, so it deforms along with the window. All overlays (one per screen) share the same scene.
 @MainActor
 final class MeshRenderer {
     let device: MTLDevice
-    /// 0 while the real window (with its own shadow) is still underneath, so the two don't add up;
-    /// in between while handing over to or from it.
     var shadowOpacity: Float = 1
     private(set) var hasScene = false
     /// Bounding box of the scene (shadow included), in global CG coordinates.
     private(set) var sceneBounds = CGRect.null
 
+    private var nativeFrame = SIMD4<Float>.zero
     private let queue: MTLCommandQueue
     private let windowPipeline: MTLRenderPipelineState
     private var indexBuffer: MTLBuffer?
@@ -81,7 +96,6 @@ final class MeshRenderer {
     private var cvTexture: TextureLease?
     private var uvScale = SIMD2<Float>(repeating: 1)
     private var uvOffset = SIMD2<Float>.zero
-    private var shadowInsets = ShadowInsets()
     private var vertices: [SIMD4<Float>] = []
     // A slot cannot be overwritten until every display using this frame completes.
     // If the GPU is behind, retain the previous mesh rather than blocking input.
@@ -92,42 +106,6 @@ final class MeshRenderer {
     }
     private var slots: [Slot] = []
     private var currentSlot: Slot?
-    private struct Plate {
-        let bounds: CGRect
-        let screen: CGRect
-        let lease: TextureLease
-        let texture: MTLTexture
-        let quad: [SIMD4<Float>]
-    }
-    private var plates: [Plate] = []
-
-    func clearBackdrop() { plates.removeAll() }
-
-    func setBackdrop(_ frames: [Backdrop], covering bounds: CGRect, screens: [CGRect]) -> Bool {
-        guard let textureCache else { return false }
-        var pending: [Plate] = []
-        for screen in screens {
-            let rect = bounds.intersection(screen)
-            guard !rect.isEmpty else { continue }
-            guard let frame = frames.first(where: { $0.screen == screen && $0.rect.contains(rect) }) else { return false }
-            guard let pixels = frame.pixels else { return false }
-            var cv: CVMetalTexture?
-            guard CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, pixels, nil, .bgra8Unorm,
-                    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), 0, &cv) == kCVReturnSuccess,
-                  let cv, let texture = CVMetalTextureGetTexture(cv) else { return false }
-            func vertex(_ x: CGFloat, _ y: CGFloat) -> SIMD4<Float> {
-                SIMD4(Float(x), Float(y), Float((x - frame.rect.minX) / frame.rect.width),
-                      Float((y - frame.rect.minY) / frame.rect.height))
-            }
-            pending.append(Plate(bounds: rect, screen: screen, lease: TextureLease(texture: cv), texture: texture,
-                                 quad: [vertex(rect.minX, rect.minY), vertex(rect.maxX, rect.minY),
-                                        vertex(rect.minX, rect.maxY), vertex(rect.maxX, rect.maxY)]))
-        }
-        guard !pending.isEmpty else { return false }
-        plates = pending
-        return true
-    }
-
     var onPresented: (@Sendable (CFTimeInterval) -> Void)?
 
     init?() {
@@ -191,7 +169,6 @@ final class MeshRenderer {
         let bufferSize = SIMD2(Float(CVPixelBufferGetWidth(pixelBuffer)), Float(CVPixelBufferGetHeight(pixelBuffer)))
         uvScale = SIMD2(Float(frame.windowRect.width), Float(frame.windowRect.height)) / bufferSize
         uvOffset = SIMD2(Float(frame.windowRect.minX), Float(frame.windowRect.minY)) / bufferSize
-        shadowInsets = frame.shadow
         return true
     }
 
@@ -199,8 +176,11 @@ final class MeshRenderer {
         let bytes = (tilesX + 3) * (tilesY + 3) * MemoryLayout<SIMD4<Float>>.stride
         guard let slot = writableSlot(bytes: bytes) else { return }
         prepareIndices(tilesX: tilesX + 2, tilesY: tilesY + 2)
-        let outset = (Float(shadowInsets.left), Float(shadowInsets.top), Float(shadowInsets.right), Float(shadowInsets.bottom))
+        let radius: Float = shadowOpacity > 0 ? 40 : 0
+        let outset = (radius, radius, radius, radius)
+        nativeFrame = SIMD4(deformer.origin.x, deformer.origin.y, deformer.size.x, deformer.size.y)
         deformer.fillVertices(tilesX: tilesX, tilesY: tilesY, outset: outset, into: &vertices)
+        NativeMesh.cover(&vertices, columns: tilesX + 3, origin: deformer.origin, size: deformer.size)
         vertices.withUnsafeBytes { data in
             slot.buffer.contents().copyMemory(from: data.baseAddress!, byteCount: bytes)
         }
@@ -213,7 +193,6 @@ final class MeshRenderer {
             maxP = simd_max(maxP, SIMD2(v.x, v.y))
         }
         sceneBounds = CGRect(x: CGFloat(minP.x), y: CGFloat(minP.y), width: CGFloat(maxP.x - minP.x), height: CGFloat(maxP.y - minP.y))
-        for plate in plates { sceneBounds = sceneBounds.union(plate.bounds) }
         hasScene = texture != nil
     }
 
@@ -230,7 +209,6 @@ final class MeshRenderer {
     }
 
     func clearScene() {
-        clearBackdrop()
         hasScene = false
         sceneBounds = .null
         texture = nil
@@ -251,21 +229,8 @@ final class MeshRenderer {
                 size: SIMD2(Float(screenRect.width), Float(screenRect.height)),
                 uvScale: uvScale,
                 uvOffset: uvOffset,
-                shadow: shadowOpacity)
+                shadow: shadowOpacity, nativeFrame: nativeFrame)
             encoder.setRenderPipelineState(windowPipeline)
-            // The background and deformed window are submitted in one drawable.
-            if let plate = plates.first(where: { $0.screen == screenRect }) {
-                var base = Uniforms(origin: uniforms.origin, size: uniforms.size,
-                                    uvScale: SIMD2(repeating: 1), uvOffset: .zero, shadow: 1)
-                plate.quad.withUnsafeBytes { bytes in
-                    encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 0)
-                }
-                encoder.setVertexBytes(&base, length: MemoryLayout<Uniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&base, length: MemoryLayout<Uniforms>.stride, index: 1)
-                encoder.setFragmentTexture(plate.texture, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                commandBuffer.addCompletedHandler { [lease = plate.lease] _ in withExtendedLifetime(lease) {} }
-            }
             encoder.setVertexBuffer(slot.buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)

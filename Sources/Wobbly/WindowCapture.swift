@@ -30,25 +30,6 @@ struct CapturedFrame: @unchecked Sendable {
     let capturedAt: CFTimeInterval
 }
 
-@MainActor
-final class Backdrop {
-    let stream: LiveCapture
-    let rect: CGRect
-    let screen: CGRect
-    private(set) var pixels: CVPixelBuffer?
-    init(stream: LiveCapture, rect: CGRect, screen: CGRect) {
-        self.stream = stream
-        self.rect = rect
-        self.screen = screen
-    }
-    func update() -> Bool {
-        guard let next = stream.take() else { return false }
-        pixels = next.pixelBuffer
-        return true
-    }
-}
-
-
 enum CaptureError: Error {
     case windowNotShareable
     case emptySample
@@ -92,50 +73,6 @@ final class WindowCapture {
         config.showsCursor = false
         _ = try? await SCScreenshotManager.captureSampleBuffer(
             contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
-    }
-
-    // Only during an actual gesture. Capture the region behind the native
-    // window, excluding the window itself. Never persist these buffers.
-    func backdrop(for info: WindowInfo) async throws -> [Backdrop] {
-        if content == nil { await refreshContent() }
-        guard let content, let target = content.windows.first(where: { $0.windowID == info.id })
-        else { throw CaptureError.windowNotShareable }
-        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        guard !own.isEmpty, target.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier
-        else { throw CaptureError.windowNotShareable }
-        var result: [Backdrop] = []
-        let area = info.frame.insetBy(dx: -200, dy: -200).integral
-        for display in content.displays {
-            let screen = display.frame
-            let rect = area.intersection(screen)
-            guard !rect.isEmpty else { continue }
-            let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [target])
-            let config = SCStreamConfiguration()
-            config.sourceRect = rect.offsetBy(dx: -screen.minX, dy: -screen.minY)
-            let scale = CGFloat(filter.pointPixelScale)
-            config.width = Int((rect.width * scale).rounded())
-            config.height = Int((rect.height * scale).rounded())
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.colorSpaceName = CGColorSpace.displayP3
-            config.showsCursor = false
-            try Task.checkCancellation()
-            config.queueDepth = 4
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-            let output = LiveOutput(id: info.id, size: rect.size,
-                                    pixels: CGSize(width: config.width, height: config.height),
-                                    scale: scale, shadow: false)
-            let stream = try LiveCapture(filter: filter, config: config, output: output)
-            result.append(Backdrop(stream: stream, rect: rect, screen: screen))
-        }
-        guard !result.isEmpty else { throw CaptureError.emptySample }
-        let deadline = CACurrentMediaTime() + 0.15
-        while result.contains(where: { $0.pixels == nil }) {
-            for source in result where source.pixels == nil { _ = source.update() }
-            if result.allSatisfy({ $0.pixels != nil }) { break }
-            guard CACurrentMediaTime() < deadline else { throw CaptureError.emptySample }
-            try await Task.sleep(for: .milliseconds(4))
-        }
-        return result
     }
 
     /// Room around the window for its shadow (an active window's reaches ~56 pt sideways and ~72 pt down).

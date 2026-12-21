@@ -32,6 +32,7 @@ final class PerformanceTests: XCTestCase {
                 model.moveGrab(to: SIMD2(300+x,20), origin: SIMD2(x,0))
                 model.step(1/120)
                 model.fillVertices(tilesX: 16, tilesY: 14, outset: (40,20,40,60), into: &vertices)
+                NativeMesh.cover(&vertices, columns: 19, origin: model.origin, size: model.size)
                 checksum += vertices[step].x
             }
             times.append((CACurrentMediaTime()-start)*10000)
