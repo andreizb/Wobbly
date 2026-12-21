@@ -106,7 +106,11 @@ final class MeshRenderer {
     }
     private var slots: [Slot] = []
     private var currentSlot: Slot?
-    var onPresented: (@Sendable (CFTimeInterval) -> Void)?
+    var onPresented: (@Sendable (CFTimeInterval, CGRect, Float, Bool) -> Void)?
+    var modifiersReleased = false
+    private var peakWarp: Float = 0
+    var presentationScreen: CGRect?
+    var trackAllPresentations = false
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
@@ -172,9 +176,9 @@ final class MeshRenderer {
         return true
     }
 
-    func update(from deformer: WindowDeformer, tilesX: Int, tilesY: Int) {
+    func update(from deformer: WindowDeformer, tilesX: Int, tilesY: Int) -> Bool {
         let bytes = (tilesX + 3) * (tilesY + 3) * MemoryLayout<SIMD4<Float>>.stride
-        guard let slot = writableSlot(bytes: bytes) else { return }
+        guard let slot = writableSlot(bytes: bytes) else { return false }
         prepareIndices(tilesX: tilesX + 2, tilesY: tilesY + 2)
         let radius: Float = shadowOpacity > 0 ? 40 : 0
         let outset = (radius, radius, radius, radius)
@@ -188,12 +192,19 @@ final class MeshRenderer {
 
         var minP = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
         var maxP = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
+        var squared: Float = 0
         for v in vertices {
+            if trackAllPresentations && v.z >= 0 && v.z <= 1 && v.w >= 0 && v.w <= 1 {
+                let base = deformer.origin + SIMD2(v.z, v.w) * deformer.size
+                squared = max(squared, simd_length_squared(SIMD2(v.x, v.y) - base))
+            }
             minP = simd_min(minP, SIMD2(v.x, v.y))
             maxP = simd_max(maxP, SIMD2(v.x, v.y))
         }
+        peakWarp = sqrt(squared)
         sceneBounds = CGRect(x: CGFloat(minP.x), y: CGFloat(minP.y), width: CGFloat(maxP.x - minP.x), height: CGFloat(maxP.y - minP.y))
         hasScene = texture != nil
+        return hasScene
     }
 
     private func writableSlot(bytes: Int) -> Slot? {
@@ -215,6 +226,8 @@ final class MeshRenderer {
         cvTexture = nil
         currentSlot = nil
         onPresented = nil
+        presentationScreen = nil
+        trackAllPresentations = false
     }
 
     func draw(in view: MTKView, screenRect: CGRect) {
@@ -240,9 +253,14 @@ final class MeshRenderer {
                 withExtendedLifetime(cvTexture) {}
                 slot.readers.withLock { $0 -= 1 }
             }
-            if let callback = onPresented {
-                onPresented = nil
-                drawable.addPresentedHandler { surface in callback(surface.presentedTime) }
+            // During a display crossing, a clearing drawable on the old
+            // screen must not be counted as the first frame on the new one.
+            if let callback = onPresented, presentationScreen == screenRect, sceneBounds.intersects(screenRect) {
+                if !trackAllPresentations { onPresented = nil }
+                // Bind geometry and modifier state at submission, not callback time.
+                drawable.addPresentedHandler { [peakWarp, modifiersReleased] surface in
+                    callback(surface.presentedTime, screenRect, peakWarp, modifiersReleased)
+                }
             }
             encoder.setFragmentTexture(texture, index: 0)
             encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)

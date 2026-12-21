@@ -32,6 +32,9 @@ final class DragSession {
     let mover = CoalescingMover()
     var captureFailed = false
     var submittedFrames = 0
+    var startedWithChord = false
+    var diagnostic: DragTrace?
+    var releaseScheduled = false
     var shortcutPoint: CGPoint?
     var releaseCommitted = false
     var deferredClick: CGEvent?
@@ -105,6 +108,7 @@ final class WobblyController: NSObject {
     private struct Press {
         let info: WindowInfo
         let point: CGPoint
+        let chord: Bool
     }
     private var preparedTitle: AXBridge.TitleProbe?
     private var press: Press?
@@ -124,6 +128,69 @@ final class WobblyController: NSObject {
     private var session: DragSession?
     private(set) var lastInputMS: Double?
     private(set) var lastFrameMS: Double?
+    // A one-shot comparison uses the same window and sampling path in both
+    // modes. No second capture, synthetic input, or persistent diagnostic log.
+    private(set) var comparisonMode: DragTrace.Mode?
+    private(set) var reports: [DragTrace.Report] = []
+    private var comparisonWindow: WindowInfo?
+    private var comparisonID = 0
+    private var finalizing = false
+    private(set) var comparisonHint: String?
+
+    func toggleComparison() {
+        comparisonID += 1
+        comparisonWindow = nil
+        finalizing = false
+        reports.removeAll()
+        comparisonHint = nil
+        comparisonMode = comparisonMode == nil ? .native : nil
+    }
+
+    private func startTrace(_ drag: DragSession, at time: Double) {
+        guard let mode = comparisonMode, !finalizing else { return }
+        guard !drag.shortcut || drag.startedWithChord else { return }
+        guard (mode == .chord) == drag.startedWithChord else {
+            comparisonHint = mode == .chord ? "Start with Fn + Control held" : "Drag without modifiers"
+            return
+        }
+        if let prior = comparisonWindow, prior.id != drag.window.id || prior.pid != drag.window.pid ||
+            !WindowHandoff.sameSize(prior.frame, drag.window.frame) {
+            comparisonHint = "Use the same window and size"
+            return
+        }
+        comparisonHint = nil
+        if mode == .native { drag.pendingModel = nil }
+        drag.diagnostic = DragTrace(mode: mode, start: time)
+    }
+
+    private func finishTrace(_ drag: DragSession, event: CGEvent, time: Double) {
+        guard drag.diagnostic != nil, !drag.releaseScheduled, !finalizing else { return }
+        let target = CGPoint(x: event.location.x - drag.grabLocal.x, y: event.location.y - drag.grabLocal.y)
+        drag.diagnostic?.release(time, target: target, observed: WindowLocator.frame(of: drag.window.id)?.origin)
+        drag.releaseScheduled = true
+        finalizing = true
+        let token = comparisonID
+        Task { [weak self, drag] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, self.comparisonID == token, let trace = drag.diagnostic else { return }
+            self.finalizing = false
+            guard drag.observedMotion else {
+                self.comparisonHint = "No window motion detected. Repeat the drag."
+                return
+            }
+            let frame = WindowLocator.frame(of: drag.window.id)
+            let final = frame.flatMap { WindowHandoff.sameSize($0, drag.window.frame) ? $0.origin : nil }
+            let report = trace.report(final: final)
+            self.reports.append(report)
+            self.comparisonWindow = drag.window
+            switch trace.mode {
+            case .native: self.comparisonMode = .animated
+            case .animated: self.comparisonMode = .chord
+            case .chord: self.comparisonMode = nil
+            }
+        }
+    }
+
     private var resizeWatch: ResizeWatch?
     private var displayLink: CADisplayLink?
     private weak var linkScreen: NSScreen?
@@ -200,11 +267,12 @@ final class WobblyController: NSObject {
                    let ax = AXBridge.titleBarCandidate(info, at: point, prepared: prepared), let down = event.copy() {
                     let drag = begin(info, at: point)
                     drag.shortcut = true
+                    drag.startedWithChord = true
                     drag.axWindow = ax
                     drag.deferredClick = down
                     return true
                 }
-                press = Press(info: info, point: point)
+                press = Press(info: info, point: point, chord: WindowHandoff.isLayoutChord(flags))
                 if settings.resizeEffect { resizeWatch = ResizeWatch(window: info, point: point) }
             } else {
                 resizeWatch = watchForResize(at: point, windows: windows)
@@ -217,17 +285,26 @@ final class WobblyController: NSObject {
                 press = nil
                 let drag = begin(down.info, at: down.point)
                 drag.firstMotion = time
+                drag.startedWithChord = down.chord
+                startTrace(drag, at: time)
                 drag.motionUntil = CACurrentMediaTime() + 0.05
                 startDisplayLink(near: event.location)
                 // WindowServer may have moved before this asynchronous input
                 // callback ran. Start capture now instead of waiting for vsync.
-                if drag.sample(WindowLocator.frame(of: drag.window.id), at: CACurrentMediaTime()) == .capture {
-                    observedFirstMove(drag, at: CACurrentMediaTime())
+                let initial = WindowLocator.frame(of: drag.window.id)
+                let sampledAt = CACurrentMediaTime()
+                if drag.sample(initial, at: sampledAt) == .capture {
+                    recordMotion(drag, at: sampledAt)
+                    observedFirstMove(drag, at: sampledAt)
                 }
             }
             guard let drag = session, drag.mouseDown else { return false }
             if drag.firstMotion == nil {
                 drag.firstMotion = time
+                startTrace(drag, at: time)
+            }
+            if drag.startedWithChord && event.flags.intersection([.maskSecondaryFn, .maskControl]).isEmpty {
+                drag.diagnostic?.releasedChordDuringDrag()
             }
             if drag.shortcut {
                 moveShortcut(drag, to: event.location)
@@ -245,6 +322,7 @@ final class WobblyController: NSObject {
         case .leftMouseUp:
             press = nil
             if drainShortcut { drainShortcut = false; return true }
+            if let drag = session { finishTrace(drag, event: event, time: time) }
             let shortcut = session?.shortcut == true && session?.mouseDown == true
             if let drag = session, drag.mouseDown {
                 if let down = drag.deferredClick, let up = event.copy() {
@@ -428,6 +506,12 @@ final class WobblyController: NSObject {
         startCapture(drag)
     }
 
+    private func recordMotion(_ drag: DragSession, at time: Double) {
+        guard drag.diagnostic != nil else { return }
+        let screen = NSScreen.containing(cgPoint: drag.cursor) ?? linkScreen
+        drag.diagnostic?.recordMotion(time, screen: screen?.cgFrame ?? .zero)
+    }
+
     private func observedFirstMove(_ drag: DragSession, at now: CFTimeInterval) {
         resizeWatch = nil
         lastInputMS = drag.firstMotion.map { max(0, now - $0) * 1000 }
@@ -435,7 +519,7 @@ final class WobblyController: NSObject {
     }
 
     private func startCapture(_ drag: DragSession) {
-        guard drag.captureTask == nil else { return }
+        guard drag.captureTask == nil, drag.diagnostic?.mode != .native else { return }
         let mode = settings.captureMode
         drag.tiles = drag.tiles ?? (settings.tilesX, settings.tilesY)
         let shadow = settings.shadow
@@ -450,7 +534,7 @@ final class WobblyController: NSObject {
                   drag.effect || drag.mouseDown || now - drag.releasedAt <= DragSession.flickGrace,
                   self.renderer.setFrame(frame) else {
                 drag.captureFailed = true
-                if drag.shortcut && drag.mouseDown { return }
+                if drag.diagnostic != nil || (drag.shortcut && drag.mouseDown) { return }
                 self.tearDown()
                 return
             }
@@ -458,10 +542,13 @@ final class WobblyController: NSObject {
             guard drag.deformer != nil else { self.tearDown(); return }
             self.renderer.shadowOpacity = shadow ? 1 : 0
             if let start = drag.firstMotion {
-                self.renderer.onPresented = { [weak self, weak drag] time in
+                self.renderer.trackAllPresentations = drag.diagnostic != nil
+                self.renderer.onPresented = { [weak self, weak drag] time, screen, warp, afterModifiers in
                     guard time >= start else { return }
                     Task { @MainActor in
-                        guard let self, let drag, self.session === drag else { return }
+                        guard let drag else { return }
+                        drag.diagnostic?.recordPresented(time, screen: screen, warp: warp, afterModifiers: afterModifiers)
+                        guard let self, self.session === drag, self.lastFrameMS == nil else { return }
                         self.lastFrameMS = (time - start) * 1000
                     }
                 }
@@ -496,19 +583,28 @@ final class WobblyController: NSObject {
         let dt = lastTick == 0 ? 0 : max(0, now - lastTick)
         lastTick = now
         guard let drag = session else { stopDisplayLink(); return }
-        if drag.mouseDown && !drag.shortcut && NSEvent.pressedMouseButtons & 1 == 0 {
+        if drag.mouseDown && !drag.shortcut && drag.diagnostic == nil && NSEvent.pressedMouseButtons & 1 == 0 {
             drag.release(at: now)
         }
         // Query only the target ID, at most once per display refresh. No AX
         // dependency and no position writes on ordinary native title drags.
-        switch drag.sample(WindowLocator.frame(of: drag.window.id), at: now) {
+        let previous = drag.origin
+        let observed = WindowLocator.frame(of: drag.window.id)
+        let sampledAt = CACurrentMediaTime()
+        let action = drag.sample(observed, at: sampledAt)
+        if previous != drag.origin { recordMotion(drag, at: sampledAt) }
+        switch action {
         case .end: tearDown(); return
         case .pause: stopDisplayLink(); return
         case .wait: return
-        case .capture: observedFirstMove(drag, at: now)
+        case .capture: observedFirstMove(drag, at: sampledAt)
         case .draw: break
         }
         if linkScreen?.cgFrame.contains(drag.cursor) == false { startDisplayLink(near: drag.cursor) }
+        if drag.diagnostic?.mode == .native || (drag.diagnostic != nil && drag.captureFailed) {
+            if drag.releaseCommitted { tearDown() }
+            return
+        }
         if drag.captureFailed {
             if drag.mouseDown { stopDisplayLink() } else { tearDown() }
             return
@@ -521,7 +617,9 @@ final class WobblyController: NSObject {
         deformer.step(Float(dt))
         if deformer.isSettled { tearDown(); return }
         let wasVisible = renderer.hasScene
-        renderer.update(from: deformer, tilesX: tiles.x, tilesY: tiles.y)
+        renderer.presentationScreen = linkScreen?.cgFrame
+        renderer.modifiersReleased = drag.diagnostic?.releasedModifiers == true
+        guard renderer.update(from: deformer, tilesX: tiles.x, tilesY: tiles.y) else { return }
         guard renderer.hasScene else { return }
         overlays.forEach { $0.render() }
         drag.submittedFrames += 1
@@ -535,7 +633,7 @@ final class WobblyController: NSObject {
     }
 
     private func tearDown() {
-        if let drag = session, !drag.effect, let input = lastInputMS {
+        if let drag = session, !drag.effect, drag.diagnostic == nil, let input = lastInputMS {
             // One aggregate result for local diagnostics. No window identity,
             // cursor positions, content, or keystrokes are stored.
             UserDefaults.standard.set(["motionMS": input, "firstFrameMS": lastFrameMS ?? -1,
@@ -558,7 +656,7 @@ final class WobblyController: NSObject {
     }
 
     private func startDisplayLink(near point: CGPoint) {
-        guard let screen = NSScreen.containing(cgPoint: point) ?? NSScreen.screens.first,
+        guard let screen = NSScreen.containing(cgPoint: point) ?? linkScreen ?? NSScreen.screens.first,
               screen !== linkScreen else { return }
         let link = screen.displayLink(target: self, selector: #selector(tick(_:)))
         displayLink?.invalidate()

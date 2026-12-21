@@ -37,6 +37,18 @@ The menu shows time from the first drag event to observed movement and to the fi
 
 Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the CPU mesh benchmark and the simulated busy-app fallback. Neither measures end-to-end display latency.
 
+### One on-device comparison
+
+Choose **Compare Drags…** in the Wobbly menu. Use the same window, size, grip and route for three steady drags of about two seconds each. Wait for the window to settle between passes. If two displays are available, cross their seam on each pass. Release away from snapping zones.
+
+1. Drag the title bar normally. This pass only observes native movement, with no capture or effect.
+2. Repeat the drag with the effect enabled automatically.
+3. Start with Fn and Control held, release both halfway through and keep dragging.
+
+Open **Drag Measurements** in the menu. The comparison stays in memory. Motion latency starts at the first drag event and ends when WindowServer first reports a changed origin. It is an observation, not a physical display timestamp. Metal latency ends at the drawable's presentation timestamp on the grip display. First warp measures the first presented mesh displaced by at least one point. Peak after modifier release uses only drawables submitted after both modifiers came up and presented before mouse-up. During-drag intervals exclude settling and separate display transitions. A missing timestamp is shown as a dash. Drop error measures the distance between the position implied by the original grip at mouse-up and the window observed 120 ms later. Travel after release uses the actual frame at mouse-up as its reference.
+
+Check the overlay visually for a visible pause, double edges, a corner flash or a jump on release. Confirm continued deformation after modifier release and compare the native and animated motion intervals. A missed presentation, missing second display or missing modifier release leaves that part unverified. Local replay and CPU benchmarks cannot establish display latency.
+
 ## Permissions
 
 | Permission | Why |
