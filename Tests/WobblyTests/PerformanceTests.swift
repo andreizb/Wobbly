@@ -18,6 +18,24 @@ final class PerformanceTests: XCTestCase {
         if ProcessInfo.processInfo.environment["WOBBLY_BENCH"] == "1" { print("BENCH busy AX ms", elapsed * 1000) }
     }
 
+    func testCenterCancelsQueuedMoveAndRapidDragOnlyAppliesLatest() {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let stub = AXUIElementCreateApplication(pid)
+        let queue = AXBridge.queue(for: pid)
+        var writes: [CGPoint] = []
+        let mover = CoalescingMover { _, point in writes.append(point) }
+        // Simulate an app that has not serviced any AX moves yet.
+        queue.sync {
+            for x in 0..<1000 { mover.move(stub, to: CGPoint(x: x, y: 30)) }
+            mover.cancelPending()
+        }
+        queue.sync { XCTAssertTrue(writes.isEmpty) }
+        queue.sync {
+            for x in 0..<1000 { mover.move(stub, to: CGPoint(x: x, y: 40)) }
+        }
+        queue.sync { XCTAssertEqual(writes, [CGPoint(x: 999, y: 40)]) }
+    }
+
     func testLatency() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["WOBBLY_BENCH"] == "1")
         let model = WobblyModel(size: SIMD2(1440,900), origin: .zero, settings: .realistic)

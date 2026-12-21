@@ -69,12 +69,16 @@ enum AXBridge {
     /// Bounded title validation only for the explicit Fn-Control gesture.
     /// No pixel data is read until an actual press.
     final class TitleProbe: @unchecked Sendable {
+        private let info: WindowInfo
+        private let point: CGPoint
         private let start = ProcessInfo.processInfo.systemUptime
         private let started = DispatchGroup()
         private let done = DispatchGroup()
         private var window: AXUIElement?
 
         init(_ info: WindowInfo, at point: CGPoint) {
+            self.info = info
+            self.point = point
             started.enter()
             done.enter()
             AXBridge.queue(for: info.pid).async { [self] in
@@ -83,6 +87,11 @@ enum AXBridge {
                 guard ProcessInfo.processInfo.systemUptime - start < 0.1 else { return }
                 window = AXBridge.titleBarWindow(info, at: point)
             }
+        }
+
+        func matches(_ candidate: WindowInfo, at location: CGPoint) -> Bool {
+            info.pid == candidate.pid && info.id == candidate.id && info.frame == candidate.frame &&
+            point == location && ProcessInfo.processInfo.systemUptime - start < 0.25
         }
 
         func result() -> AXUIElement? {
@@ -94,7 +103,8 @@ enum AXBridge {
         }
     }
 
-    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint) -> AXUIElement? {
+    static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint, prepared: TitleProbe? = nil) -> AXUIElement? {
+        if let prepared, prepared.matches(info, at: point) { return prepared.result() }
         return TitleProbe(info, at: point).result()
     }
 
@@ -242,6 +252,18 @@ final class CoalescingMover {
     private let lock = NSLock()
     private var pending: (AXUIElement, CGPoint)?
     private var scheduled = false
+    private let write: (AXUIElement, CGPoint) -> Void
+
+    init(write: @escaping (AXUIElement, CGPoint) -> Void = AXBridge.setPosition) {
+        self.write = write
+    }
+
+    // Cancel an outstanding position write before a system layout command.
+    func cancelPending() {
+        lock.lock()
+        pending = nil
+        lock.unlock()
+    }
 
     func move(_ window: AXUIElement, to point: CGPoint) {
         lock.lock()
@@ -257,7 +279,7 @@ final class CoalescingMover {
             pending = nil
             scheduled = false
             lock.unlock()
-            if let (window, point) = job { AXBridge.setPosition(window, point) }
+            if let (window, point) = job { write(window, point) }
         }
     }
 }

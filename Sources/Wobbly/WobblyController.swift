@@ -26,7 +26,7 @@ final class DragSession {
     var effect = false
     var observedMotion = false
     var lastSample: CFTimeInterval = 0
-    // Only the explicit drag-anywhere shortcut writes window positions.
+    // Only explicit shortcuts, including validated Fn-Control title drags, write positions.
     var shortcut = false
     var axWindow: AXUIElement?
     let mover = CoalescingMover()
@@ -106,6 +106,7 @@ final class WobblyController: NSObject {
         let info: WindowInfo
         let point: CGPoint
     }
+    private var preparedTitle: AXBridge.TitleProbe?
     private var press: Press?
     private var drainShortcut = false
 
@@ -167,7 +168,15 @@ final class WobblyController: NSObject {
     func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let time = Double(event.timestamp) * 1e-9
         switch type {
+        case .flagsChanged:
+            guard settings.enabled, settings.titleBarDrag, session == nil, press == nil,
+                  WindowHandoff.isLayoutChord(event.flags), WindowHandoff.permitsTitleDrag(event.flags),
+                  let info = WindowLocator.window(at: event.location),
+                  WindowHandoff.isCandidate(event.location, in: info.frame) else { return false }
+            preparedTitle = AXBridge.TitleProbe(info, at: event.location)
+            return false
         case .leftMouseDown:
+            let prepared = preparedTitle
             cancelAll()
             drainShortcut = false
             guard settings.enabled else { return false }
@@ -188,7 +197,7 @@ final class WobblyController: NSObject {
                 // Control-click can open a context menu before a native drag.
                 // Own Fn-Control only on a validated, noninteractive title hit.
                 if WindowHandoff.isLayoutChord(flags),
-                   let ax = AXBridge.titleBarCandidate(info, at: point), let down = event.copy() {
+                   let ax = AXBridge.titleBarCandidate(info, at: point, prepared: prepared), let down = event.copy() {
                     let drag = begin(info, at: point)
                     drag.shortcut = true
                     drag.axWindow = ax
@@ -208,19 +217,26 @@ final class WobblyController: NSObject {
                 press = nil
                 let drag = begin(down.info, at: down.point)
                 drag.firstMotion = time
+                drag.motionUntil = CACurrentMediaTime() + 0.05
                 startDisplayLink(near: event.location)
+                // WindowServer may have moved before this asynchronous input
+                // callback ran. Start capture now instead of waiting for vsync.
+                if drag.sample(WindowLocator.frame(of: drag.window.id), at: CACurrentMediaTime()) == .capture {
+                    observedFirstMove(drag, at: CACurrentMediaTime())
+                }
             }
             guard let drag = session, drag.mouseDown else { return false }
             if drag.firstMotion == nil {
+                drag.firstMotion = time
+            }
+            if drag.shortcut {
+                moveShortcut(drag, to: event.location)
+                // Never queue activation IPC ahead of the first position write.
                 if drag.deferredClick != nil, let ax = drag.axWindow {
                     let pid = drag.window.pid
                     AXBridge.queue(for: pid).async { AXBridge.raise(ax, pid: pid) }
                     drag.deferredClick = nil
                 }
-                drag.firstMotion = time
-            }
-            if drag.shortcut {
-                moveShortcut(drag, to: event.location)
                 return true
             }
             drag.motionUntil = CACurrentMediaTime() + 0.05
@@ -249,6 +265,7 @@ final class WobblyController: NSObject {
             return shortcut
         case .keyDown:
             if WindowHandoff.isLayoutCommand(event.flags, keyCode: event.getIntegerValueField(.keyboardEventKeycode)) {
+                session?.mover.cancelPending()
                 cancelAll()
             }
             return false
@@ -257,7 +274,11 @@ final class WobblyController: NSObject {
     }
 
     func cancelAll() {
-        if let drag = session, drag.shortcut && drag.mouseDown { drainShortcut = true }
+        preparedTitle = nil
+        if let drag = session, drag.shortcut && drag.mouseDown {
+            drag.mover.cancelPending()
+            drainShortcut = true
+        }
         press = nil
         zoomTimer?.invalidate()
         pendingZoom = nil
@@ -302,6 +323,9 @@ final class WobblyController: NSObject {
         let safe = WindowHandoff.safeOrigin(CGRect(origin: desired, size: drag.window.frame.size),
                                             cursor: point, screens: NSScreen.screens.map(\.cgVisibleFrame))
         drag.mover.move(ax, to: safe)
+        // A validated explicit drag already has a target. Overlap the
+        // screenshot with AX, but draw only on confirmed window motion.
+        if drag.captureTask == nil { startCapture(drag) }
         drag.motionUntil = CACurrentMediaTime() + 0.08
         startDisplayLink(near: point)
     }
@@ -404,6 +428,12 @@ final class WobblyController: NSObject {
         startCapture(drag)
     }
 
+    private func observedFirstMove(_ drag: DragSession, at now: CFTimeInterval) {
+        resizeWatch = nil
+        lastInputMS = drag.firstMotion.map { max(0, now - $0) * 1000 }
+        startCapture(drag)
+    }
+
     private func startCapture(_ drag: DragSession) {
         guard drag.captureTask == nil else { return }
         let mode = settings.captureMode
@@ -437,6 +467,10 @@ final class WobblyController: NSObject {
                 }
             }
             self.startDisplayLink(near: drag.cursor)
+            // Submit as soon as the texture is ready. Re-read the actual
+            // position first so a delayed result cannot resurrect an old frame.
+            self.advance(at: CACurrentMediaTime())
+            guard self.session === drag else { return }
             if !drag.effect && drag.mouseDown && mode != .snapshot {
                 drag.startLive = Task { [weak self, weak drag] in
                     do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
@@ -454,8 +488,12 @@ final class WobblyController: NSObject {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
-        let now = CACurrentMediaTime()
-        let dt = lastTick == 0 ? 1.0 / Double(max(60, linkScreen?.maximumFramesPerSecond ?? 60)) : now - lastTick
+        guard link === displayLink else { return }
+        advance(at: CACurrentMediaTime())
+    }
+
+    private func advance(at now: CFTimeInterval) {
+        let dt = lastTick == 0 ? 0 : max(0, now - lastTick)
         lastTick = now
         guard let drag = session else { stopDisplayLink(); return }
         if drag.mouseDown && !drag.shortcut && NSEvent.pressedMouseButtons & 1 == 0 {
@@ -467,10 +505,7 @@ final class WobblyController: NSObject {
         case .end: tearDown(); return
         case .pause: stopDisplayLink(); return
         case .wait: return
-        case .capture:
-            resizeWatch = nil
-            lastInputMS = drag.firstMotion.map { max(0, now - $0) * 1000 }
-            startCapture(drag)
+        case .capture: observedFirstMove(drag, at: now)
         case .draw: break
         }
         if linkScreen?.cgFrame.contains(drag.cursor) == false { startDisplayLink(near: drag.cursor) }

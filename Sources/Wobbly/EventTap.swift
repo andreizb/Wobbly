@@ -5,6 +5,20 @@
 import CoreGraphics
 import Foundation
 
+/// Ownership is decided exactly once per press. Releasing either modifier
+/// cannot hand a half-consumed mouse sequence back to another app.
+struct MouseSequence {
+    private(set) var owned = false
+
+    mutating func begin(owned: Bool) { self.owned = owned }
+
+    mutating func consume(_ type: CGEventType) -> Bool {
+        guard type == .leftMouseDragged || type == .leftMouseUp else { return false }
+        defer { if type == .leftMouseUp { owned = false } }
+        return owned
+    }
+}
+
 /// Session-level mouse event tap. Requires the Accessibility permission because it can
 /// swallow events (if the handler returns true, the app underneath never receives them).
 final class EventTap: @unchecked Sendable {
@@ -14,7 +28,7 @@ final class EventTap: @unchecked Sendable {
     var onDisabled: (@MainActor () -> Void)?
     private let settings = Settings()
     // Accessed only by the input thread.
-    private var ownsSequence = false
+    private var sequence = MouseSequence()
     private let handler: Handler
     private var tap: CFMachPort?
     private let lock = NSLock()
@@ -26,7 +40,7 @@ final class EventTap: @unchecked Sendable {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -75,23 +89,27 @@ final class EventTap: @unchecked Sendable {
             lock.lock()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             lock.unlock()
-            ownsSequence = false
+            sequence.begin(owned: false)
             DispatchQueue.main.async { [weak self] in self?.onDisabled?() }
             return false
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
+        // Only preflight a chord press. Modifier release has no gesture semantics.
+        if type == .flagsChanged && (!WindowHandoff.isLayoutChord(event.flags) || sequence.owned) {
+            return false
+        }
         if type == .keyDown && !WindowHandoff.isLayoutCommand(event.flags,
             keyCode: event.getIntegerValueField(.keyboardEventKeycode)) { return false }
         if type == .leftMouseDown {
-            ownsSequence = false
+            sequence.begin(owned: false)
             if settings.enabled && (settings.modifier.matches(event.flags) || (settings.titleBarDrag && WindowHandoff.isLayoutChord(event.flags) && WindowHandoff.permitsTitleDrag(event.flags))) {
                 // Only an explicit shortcut needs a synchronous ownership decision.
-                ownsSequence = DispatchQueue.main.sync { handler(type, event) }
-                return ownsSequence
+                let owned = DispatchQueue.main.sync { handler(type, event) }
+                sequence.begin(owned: owned)
+                return owned
             }
         }
-        let consume = type != .keyDown && ownsSequence
-        if type == .leftMouseUp { ownsSequence = false }
+        let consume = sequence.consume(type)
         guard let copy = event.copy() else { return consume }
         DispatchQueue.main.async { [weak self] in _ = self?.handler(type, copy) }
         return consume

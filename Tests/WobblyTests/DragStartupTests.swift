@@ -154,4 +154,62 @@ final class DragStartupTests: XCTestCase {
             XCTAssertGreaterThan(peak, 120)
         }
     }
+
+    @MainActor func testFnControlReleasedBeforeOrAfterFirstMotion() async throws {
+        for firstDrag in [false, true] {
+            for releaseFirst: CGEventFlags in [.maskControl, .maskSecondaryFn] {
+                let chord: CGEventFlags = [.maskSecondaryFn, .maskControl]
+                let session = drag()
+                var input = MouseSequence()
+                session.shortcut = WindowHandoff.isLayoutChord(chord) && WindowHandoff.permitsTitleDrag(chord)
+                input.begin(owned: session.shortcut)
+                XCTAssertTrue(input.owned)
+                let initial = session.window.frame
+                if firstDrag {
+                    XCTAssertTrue(input.consume(.leftMouseDragged))
+                    XCTAssertEqual(session.sample(initial.offsetBy(dx: 30, dy: 0), at: 1), .capture)
+                }
+                for flags in [chord.subtracting(releaseFirst), CGEventFlags()] {
+                    XCTAssertFalse(input.consume(.flagsChanged))
+                    XCTAssertFalse(WindowHandoff.isLayoutCommand(flags, keyCode: 63))
+                    XCTAssertTrue(input.owned)
+                }
+                XCTAssertTrue(input.consume(.leftMouseDragged))
+                let moved = initial.offsetBy(dx: 105, dy: 12)
+                XCTAssertEqual(session.sample(moved, at: 1.008), firstDrag ? .draw : .capture)
+                let model = try XCTUnwrap(session.takeModel(at: 1.012))
+                session.deformer = model
+                XCTAssertGreaterThan(model.maxDisplacement, 60)
+                XCTAssertEqual(session.origin, moved.origin)
+                XCTAssertTrue(input.consume(.leftMouseUp))
+                session.release(at: 1.015)
+                XCTAssertFalse(input.owned)
+                XCTAssertEqual(session.sample(moved, at: 1.05), .draw)
+                for _ in 0..<480 { model.step(1 / 120) }
+                XCTAssertTrue(model.isSettled)
+                XCTAssertEqual(model.origin, SIMD2(105,12))
+            }
+        }
+    }
+
+    @MainActor func testValidatedShortcutWithEarlyTextureWaitsForPosition() async throws {
+        let session = drag()
+        session.shortcut = true
+        session.motionUntil = 1.08
+        session.deformer = try XCTUnwrap(session.takeModel(at: 1))
+        XCTAssertEqual(session.sample(session.window.frame, at: 1.003), .wait)
+        let actual = session.window.frame.offsetBy(dx: 60, dy: 9)
+        XCTAssertEqual(session.sample(actual, at: 1.006), .capture)
+        XCTAssertEqual(session.origin, actual.origin)
+        XCTAssertGreaterThan(try XCTUnwrap(session.model).maxDisplacement, 40)
+        XCTAssertNil(session.takeModel(at: 1.007))
+    }
+
+    func testNativeSequenceCannotBeStolenByModifiers() {
+        var input = MouseSequence()
+        input.begin(owned: false)
+        for type: CGEventType in [.leftMouseDragged, .flagsChanged, .keyDown, .leftMouseDragged, .leftMouseUp] {
+            XCTAssertFalse(input.consume(type))
+        }
+    }
 }

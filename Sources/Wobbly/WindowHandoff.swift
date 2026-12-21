@@ -40,9 +40,18 @@ enum WindowHandoff {
         }
     }
 
+    // Keep a reachable grab on its current screen. Never teleport a window to
+    // a distant display merely because the pointer crossed a gap in the layout.
     static func safeOrigin(_ frame: CGRect, cursor: CGPoint, screens: [CGRect]) -> CGPoint {
         guard !reachable(frame, on: screens), let first = screens.first else { return frame.origin }
-        let screen = screens.first(where: { $0.contains(cursor) }) ?? screens.first(where: { $0.intersects(frame) }) ?? first
+        let screen = screens.first(where: { $0.contains(cursor) }) ?? screens.min { a, b in
+            func distance(_ rect: CGRect) -> CGFloat {
+                let x = min(max(cursor.x, rect.minX), rect.maxX)
+                let y = min(max(cursor.y, rect.minY), rect.maxY)
+                return hypot(cursor.x - x, cursor.y - y)
+            }
+            return distance(a) < distance(b)
+        } ?? first
         let width = min(160, frame.width, screen.width)
         return CGPoint(x: min(max(frame.minX, screen.minX + width - frame.width), screen.maxX - width),
                        y: min(max(frame.minY, screen.minY), screen.maxY - min(40, screen.height)))

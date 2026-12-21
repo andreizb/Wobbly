@@ -79,4 +79,25 @@ final class WindowHandoffTests: XCTestCase {
         let frame = CGRect(x: -1230, y: -120, width: 940, height: 600)
         XCTAssertEqual(WindowHandoff.safeOrigin(frame, cursor: .zero, screens: screens), frame.origin)
     }
+
+    func testGapKeepsWindowNearPointerRegardlessOfMonitorOrder() {
+        let left = CGRect(x: -2400, y: -400, width: 1600, height: 900)
+        let right = CGRect(x: 0, y: 30, width: 1440, height: 870)
+        let cursor = CGPoint(x: -790, y: 620)
+        let frame = CGRect(x: -795, y: 612, width: 640, height: 400)
+        for order in [[left, right], [right, left]] {
+            let origin = WindowHandoff.safeOrigin(frame, cursor: cursor, screens: order)
+            let result = CGRect(origin: origin, size: frame.size)
+            XCTAssertTrue(WindowHandoff.reachable(result, on: [left]))
+            XCTAssertLessThan(hypot(origin.x - frame.minX, origin.y - frame.minY), 250)
+        }
+    }
+
+    func testContinuousDragAcrossDisplaysHasNoCornerJump() {
+        for x in stride(from: -1800, through: 1300, by: 2) {
+            let point = CGPoint(x: x, y: 200)
+            let frame = CGRect(x: x - 440, y: 180, width: 880, height: 520)
+            XCTAssertEqual(WindowHandoff.safeOrigin(frame, cursor: point, screens: screens), frame.origin)
+        }
+    }
 }
