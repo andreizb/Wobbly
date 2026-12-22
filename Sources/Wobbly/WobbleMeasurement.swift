@@ -60,7 +60,7 @@ struct WobbleMeasurement {
         let sorted = intervals.sorted()
         let p95 = sorted.isEmpty ? -1 : sorted[Int(ceil(0.95 * Double(sorted.count))) - 1]
         return [
-            "build": 45,
+            "build": 46,
             "plateMasked": plateMasked ? 1 : 0,
             "failureStage": Double(failureStage.rawValue),
             "referenceStage": Double(referenceStage),

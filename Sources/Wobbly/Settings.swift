@@ -72,7 +72,16 @@ final class Settings {
     private static let defaultTilesX = 16
     private static let defaultTilesY = 14
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    var loginItemInitialized: Bool {
+        get { defaults.bool(forKey: "loginItemInitialized") }
+        set { defaults.set(newValue, forKey: "loginItemInitialized") }
+    }
 
     var enabled: Bool {
         get { defaults.object(forKey: "enabled") as? Bool ?? true }

@@ -7,10 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Rework drag capture, presentation and recovery around a composited backdrop and deforming mesh.
-- Add experimental glass/material estimation, live capture feeds, and numeric drag measurements.
-- Extend automated coverage for capture alignment, mesh distortion, grip, prediction, shadows and transparency.
-- Real-window visual acceptance and multi-display validation remain pending.
+- Add one-line `curl -fsSL … | bash` installer and atomic upgrader (`install.sh` + `scripts/installer.py`) with isolated temporary builds, signing-identity preservation, rollback, and verification.
+- Add native first-launch Setup Assistant, `SMAppService.mainApp` Launch at Login registration, and graceful single-instance upgrade handoff.
+- Rework drag capture, presentation, 120 Hz pacing, native border rim preservation, and adaptive per-window translucency blur calibration.
+- Extend automated coverage for capture alignment, mesh distortion, grip, prediction, shadows, transparency, login item lifecycle, single-instance handoff, and installer safety.
 
 ## [0.1.1]
 

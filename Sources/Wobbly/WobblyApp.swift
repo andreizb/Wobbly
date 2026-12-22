@@ -18,15 +18,25 @@ struct WobblyApp {
             app.setActivationPolicy(.accessory)
             exit(MeshCheck.run() ? 0 : 1)
         }
-        let lock = FileManager.default.temporaryDirectory.appendingPathComponent("io.github.jsgrrchg.Wobbly.input.lock")
-        let fd = open(lock.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
-        defer { close(fd) }
+        let instanceLock: SingleInstanceLock
+        let relaunching = CommandLine.arguments.contains("--relaunch")
+        switch SingleInstanceLock.acquire(allowSameInstanceTakeover: relaunching) {
+        case .acquired(let lock):
+            instanceLock = lock
+        case .alreadyRunningSameInstance:
+            DistributedNotificationCenter.default().postNotificationName(
+                .wobblyReopenRequested, object: nil, userInfo: nil, deliverImmediately: true)
+            return
+        case .busy:
+            return
+        }
         // Build 33 introduced a flag which could silently disable all deformation.
         UserDefaults.standard.removeObject(forKey: "fullMesh")
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
-        app.run()
+        withExtendedLifetime(instanceLock) {
+            app.run()
+        }
     }
 }

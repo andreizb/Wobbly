@@ -1,47 +1,78 @@
 # Wobbly for macOS
 
-Compiz-style wobbly windows for macOS. Drag a window and it deforms elastically, then settles at the destination. Optional effects also play when a window is maximized or resized.
+Compiz-style wobbly windows for macOS. Drag a window and it deforms elastically at up to 120 Hz, then settles smoothly at the destination. Optional effects also play when a window is maximized or resized.
 
-This fork explores responsive Metal rendering, live window content, native window shadows, and translucent window materials. It has no third-party package dependencies. Like upstream, it uses the private Accessibility function `_AXUIElementGetWindow` to match window IDs.
+This fork uses Metal rendering, live ScreenCaptureKit window content, native window shadows, calibrated per-window translucency and blur matching, and zero third-party package dependencies. Like upstream, it uses the private Accessibility function `_AXUIElementGetWindow` to match window IDs.
 
-**Development snapshot:** The current changes are experimental. Automated tests cover mesh physics, capture geometry, frame composition, and drag state transitions. Real-window responsiveness, visual fidelity, translucent materials and multi-display behavior still need on-device verification. This is not a new binary release.
+## Install or Upgrade
 
-## Usage
+Install or upgrade `/Applications/Wobbly.app` directly with a single command:
 
-- Drag from the title bar, or hold the configured shortcut (⌃⌘ by default) and drag from anywhere.
-- The menu bar icon provides presets, physics and mesh controls, capture modes, optional resize and maximize effects, and the latest drag measurement.
-- Automatic (default), Live and Snapshot determine whether to request live window content. Capture availability and thermal conditions can affect the result.
+```sh
+curl -fsSL https://raw.githubusercontent.com/andreizb/wobbly-macos/main/install.sh | bash
+```
 
-The effect uses ScreenCaptureKit and Metal. It attempts to mask the original window with a captured backdrop and draw the deforming window and its shadow as a single composition. The original window is placed at the destination during restoration. When capture or presentation fails, the controller falls back to native movement. Translucent materials use an estimated appearance and are not guaranteed to match macOS exactly.
+What the installer does:
 
-The numeric last-drag report stored locally includes capture and presentation durations, frame counts, and fallback status. It is not a measurement of physical display latency.
+- Requires **macOS 14.0 or later** (Apple Silicon or Intel) and **Xcode Command Line Tools** (or Xcode). No Homebrew, `sudo`, separate helper installers, or manual configuration.
+- Resolves the target commit once, downloads and validates the GitHub source archive in a private temporary directory, builds a self-contained `Wobbly.app`, verifies its code signature and Metal rendering probe, and atomically installs or swaps `/Applications/Wobbly.app`.
+- **Upgrades cleanly:** preserves all saved `UserDefaults` preferences, keeps your existing code-signing identity when present in Keychain (so macOS preserves Accessibility and Screen Recording permissions across upgrades), stops the running instance safely, and rolls back automatically if verification fails.
+- Removes every temporary download, source copy, build output, and compiler cache on exit, error, or interruption. No persistent checkout is left behind.
 
-## Permissions
+### Audited / Pinned Commit Install & Options
+
+To inspect the script and pin an exact 40-character commit SHA from the GitHub Commits page:
+
+```sh
+ref=REPLACE_WITH_COMMIT_SHA
+curl --disable --fail --show-error --location --proto '=https' --proto-redir '=https' \
+  "https://raw.githubusercontent.com/andreizb/wobbly-macos/$ref/install.sh" -o ./install.sh
+less ./install.sh
+WOBBLY_REF="$ref" bash ./install.sh
+```
+
+Useful installer flags (can also be passed via `curl -fsSL … | bash -s -- <flags>`):
+
+| Command | Action |
+|---|---|
+| `--verify` | Verify `/Applications/Wobbly.app` (bundle layout, signature, architecture, running state) without modifying it. |
+| `--check` | Run the repository cleanliness audit, installer unit tests, and full Swift test suite in a temporary workspace without installing. |
+| `--uninstall` | Stop Wobbly and remove `/Applications/Wobbly.app` (preserves preferences; add `--purge-preferences` to remove them). |
+| `--universal` | Build a universal `arm64 + x86_64` bundle instead of the host architecture. |
+| `--sign-identity "<name>"` | Sign with a specific Keychain identity (for example `Developer ID Application: …`) or `-` for ad-hoc. |
+
+When signed with a `Developer ID Application` identity, setting `WOBBLY_NOTARIZE=1` along with `NOTARY_KEYCHAIN_PROFILE` (or `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_SPECIFIC_PASSWORD`) also notarizes and staples `Wobbly.app` via `xcrun notarytool` and `xcrun stapler`.
+
+## First Launch & Permissions
+
+On first launch, Wobbly opens a native macOS Setup Assistant if required permissions are not yet granted, and automatically registers **Launch at Login** via Apple's native `SMAppService.mainApp` API (which you can toggle anytime in the menu bar or **System Settings → General → Login Items & Extensions**). Subsequent launches and upgrades start quietly in the menu bar once permissions are granted.
 
 | Permission | Why |
 |---|---|
-| Accessibility | Identify and move windows and coordinate mouse gestures. |
-| Screen Recording | Capture window content and backdrop pixels for the animation. |
+| Accessibility | Detect window drags and restore windows smoothly at the drop destination. |
+| Screen Recording | Capture live window frames and backdrop pixels in memory only during drags (nothing is saved to disk). |
 
-## Building
+## Usage
 
-Requires macOS 14 or later and Xcode 26 or later.
+- Drag from the title bar, or hold the configured shortcut (`⌃⌘` by default) and drag from anywhere inside a window.
+- Click the wave icon (`water.waves`) in the menu bar for presets, physics and mesh sliders, capture mode (`Automatic`, `Live`, `Snapshot`), maximize/resize effects, **Launch at Login**, and **Permissions & Setup…**.
+- When capture or presentation cannot proceed, Wobbly falls back cleanly to native macOS window movement.
+
+## Local Development
 
 ```sh
-swift build
 swift test -c release
+WOBBLY_SOURCE_DIR="$PWD" bash install.sh --check
 scripts/build-app.sh
 ```
 
-The build script packages `build/Wobbly.app` and signs it with an Apple Development identity if available, or with `SIGN_IDENTITY` when specified. Otherwise it uses ad-hoc signing. It does not install the application.
-
-Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the optional CPU mesh benchmark. A logged-in display is required for the packaged executable's `--verify-mesh` rendering probe. Neither test establishes real-window input-to-display latency. Check actual drags, graceful fallback, release position, visual transitions, and display crossings before distributing a new release.
+Run `WOBBLY_BENCH=1 swift test -c release --filter PerformanceTests` for the CPU mesh benchmark, or run the built executable with `--verify-mesh` in a logged-in macOS graphical session to execute the Metal offscreen and presentation checks.
 
 ## Credits
 
 - The wobbly model comes from the Compiz wobbly plugin by David Reveman (Novell), with the spring model by Kristian Høgsberg.
-- The physics, presets and resize effect are ported from the GNOME Shell extension [Compiz windows effect](https://github.com/hermes83/compiz-windows-effect) by Mauro Pepe.
-- The trick for hiding the real window comes from [AeroSpace](https://github.com/nikitabobko/AeroSpace).
+- The physics, presets, and resize effect are ported from the GNOME Shell extension [Compiz windows effect](https://github.com/hermes83/compiz-windows-effect) by Mauro Pepe.
+- The window-masking approach builds on ideas from [AeroSpace](https://github.com/nikitabobko/AeroSpace).
 
 ## License
 

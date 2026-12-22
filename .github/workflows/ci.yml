@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate installer bootstrap syntax
+        run: bash -n install.sh
+
+      - name: Run installer check suite and Swift tests
+        run: WOBBLY_SOURCE_DIR="$PWD" bash install.sh --check
+
+      - name: Verify fresh install and idempotent upgrade in isolated prefix
+        run: |
+          PREFIX="$RUNNER_TEMP/Applications"
+          mkdir -p "$PREFIX"
+          WOBBLY_SOURCE_DIR="$PWD" bash install.sh \
+            --prefix "$PREFIX" --sign-identity - --no-launch --skip-mesh-check
+          WOBBLY_SOURCE_DIR="$PWD" bash install.sh --verify --prefix "$PREFIX"
+          # Idempotent upgrade in place
+          WOBBLY_SOURCE_DIR="$PWD" bash install.sh \
+            --prefix "$PREFIX" --sign-identity - --no-launch --skip-mesh-check
+          WOBBLY_SOURCE_DIR="$PWD" bash install.sh --verify --prefix "$PREFIX"
+          WOBBLY_SOURCE_DIR="$PWD" bash install.sh --uninstall --prefix "$PREFIX"

@@ -286,7 +286,7 @@ final class GlassFitAndPlateTests: XCTestCase {
         m.ready = 5.01
         m.plateMasked = true
         m.failureStage = .backdropUnavailable
-        XCTAssertEqual(m.report["build"], 45)
+        XCTAssertEqual(m.report["build"], 46)
         XCTAssertEqual(m.report["nativeFallback"], 1)
         XCTAssertEqual(m.report["failureStage"], Double(DragFailureStage.backdropUnavailable.rawValue))
         XCTAssertEqual(m.report["deformed"], 0)

@@ -23,10 +23,12 @@ enum Permissions {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Settings()
+    private let loginItem = LoginItemService()
     private var controller: WobblyController?
     private var tap: EventTap?
     private var statusItem: NSStatusItem?
     private var permissionTimer: Timer?
+    private var onboarding: OnboardingWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private weak var presetItem: NSMenuItem?
 
@@ -34,30 +36,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller = WobblyController(settings: settings)
         setUpStatusItem()
         installSignalHandlers()
+        observeReopen()
+
+        _ = loginItem.registerOnFirstLaunchIfNeeded(settings: settings)
 
         guard controller != nil else {
             NSLog("Wobbly: Metal unavailable")
             return
         }
-        if !Permissions.screenCaptureGranted { CGRequestScreenCaptureAccess() }
-        if !startTap(prompt: true) {
-            permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.startTap(prompt: false) else { return }
+
+        let axGranted = Permissions.accessibilityGranted(prompt: false)
+        let scGranted = Permissions.screenCaptureGranted
+
+        if axGranted {
+            _ = startTap(prompt: false)
+        } else {
+            startPermissionPolling()
+        }
+
+        if !axGranted || !scGranted {
+            showOnboarding()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        onboarding?.close()
+        tap?.stop()
+        controller?.cancelAll(flush: true)
+    }
+
+    private func observeReopen() {
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleReopenRequest),
+            name: .wobblyReopenRequested,
+            object: nil
+        )
+    }
+
+    @objc private func handleReopenRequest() {
+        if !Permissions.accessibilityGranted(prompt: false) || !Permissions.screenCaptureGranted {
+            showOnboarding()
+        } else {
+            statusItem?.button?.performClick(nil)
+        }
+    }
+
+    private func startPermissionPolling() {
+        permissionTimer?.invalidate()
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.startTap(prompt: false) else { return }
+                self.permissionTimer?.invalidate()
+                self.permissionTimer = nil
+            }
+        }
+    }
+
+    private func showOnboarding() {
+        if onboarding == nil {
+            onboarding = OnboardingWindowController(settings: settings, loginItem: loginItem) { [weak self] in
+                guard let self else { return }
+                if self.tap == nil, self.startTap(prompt: false) {
                     self.permissionTimer?.invalidate()
                     self.permissionTimer = nil
                 }
             }
         }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        tap?.stop()
-        controller?.cancelAll(flush: true)
+        onboarding?.present()
     }
 
     @discardableResult
     private func startTap(prompt: Bool) -> Bool {
+        guard tap == nil else { return true }
         guard Permissions.accessibilityGranted(prompt: prompt), let controller else { return false }
         let tap = EventTap { type, event in controller.handle(type, event) }
         tap.onDisabled = { controller.cancelAll() }
@@ -187,6 +241,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(
             title: screenCapture ? "Screen Recording: Granted" : "Grant Screen Recording…",
             action: screenCapture ? nil : #selector(openScreenCapture), keyEquivalent: ""))
+
+        switch loginItem.state {
+        case .enabled:
+            let item = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+            item.state = .on
+            menu.addItem(item)
+        case .notRegistered:
+            let item = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+            item.state = .off
+            menu.addItem(item)
+        case .requiresApproval:
+            menu.addItem(NSMenuItem(
+                title: "Approve Launch at Login…",
+                action: #selector(openLoginItemsSettings), keyEquivalent: ""))
+        case .unavailable:
+            break
+        }
+
+        menu.addItem(NSMenuItem(
+            title: (accessibility && screenCapture) ? "Permissions & Setup…" : "Open Setup Assistant…",
+            action: #selector(openOnboarding), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Wobbly", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
@@ -255,11 +330,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openAccessibility() {
+        _ = Permissions.accessibilityGranted(prompt: true)
         Permissions.openPrivacySettings("Privacy_Accessibility")
     }
 
     @objc private func openScreenCapture() {
         CGRequestScreenCaptureAccess()
         Permissions.openPrivacySettings("Privacy_ScreenCapture")
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let shouldEnable = loginItem.state != .enabled
+        _ = loginItem.setEnabled(shouldEnable, settings: settings)
+    }
+
+    @objc private func openLoginItemsSettings() {
+        loginItem.openSystemSettings()
+    }
+
+    @objc private func openOnboarding() {
+        showOnboarding()
     }
 }

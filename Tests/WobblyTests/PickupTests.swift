@@ -48,7 +48,7 @@ final class PickupTests: XCTestCase {
         m.estimatedMaterial = 42.5
         for index in 1...21 { m.record(10 + Double(index) * 0.008, warp: 40) }
         m.record(10.215, warp: 36)
-        XCTAssertEqual(m.report["build"], 45)
+        XCTAssertEqual(m.report["build"], 46)
         XCTAssertEqual(m.report["plateMasked"], 1)
         XCTAssertEqual(m.report["failureStage"], 0)
         XCTAssertEqual(m.report["liveFrames"], 14)
