@@ -32,6 +32,30 @@ enum WindowHandoff {
         abs(current.width - initial.width) < 1 && abs(current.height - initial.height) < 1
     }
 
+    static func inPickupStrip(_ point: CGPoint, frame: CGRect) -> Bool {
+        guard frame.width >= 160, frame.height >= 90, frame.contains(point) else { return false }
+        let y = point.y - frame.minY
+        return y >= 5 && y <= 39 && point.x - frame.minX > 72 && frame.maxX - point.x > 12
+    }
+
+    static func matchesPrediction(_ a: WindowInfo, _ b: WindowInfo, age: Double) -> Bool {
+        a.id != 0 && a.id == b.id && a.pid == b.pid && a.frame == b.frame && age >= 0 && age <= 0.66
+    }
+
+    static func dragOrigin(cursor: CGPoint, grip: CGPoint) -> CGPoint {
+        CGPoint(x: (cursor.x - grip.x).rounded(), y: (cursor.y - grip.y).rounded())
+    }
+
+    /// An unreachable title alone does not mean the body disappeared, e.g.
+    /// when a user grabs a toolbar and moves it above the visible frame.
+    static func atParkingPosition(_ frame: CGRect, on screens: [CGRect]) -> Bool {
+        guard !screens.isEmpty, !frame.isEmpty else { return false }
+        return screens.allSatisfy {
+            let overlap = frame.intersection($0)
+            return overlap.isNull || overlap.width <= 2 || overlap.height <= 2
+        }
+    }
+
     static func reachable(_ frame: CGRect, on screens: [CGRect]) -> Bool {
         let bar = CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: min(32, frame.height)))
         return screens.contains {

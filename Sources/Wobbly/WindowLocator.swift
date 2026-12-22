@@ -130,6 +130,14 @@ enum WindowLocator {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     }
 
+    static func needsRaise(_ target: WindowInfo) -> Bool {
+        let front = onScreenWindows().first { entry in
+            (entry[kCGWindowOwnerPID as String] as? Int) == Int(target.pid) &&
+            (entry[kCGWindowLayer as String] as? Int) == 0
+        }
+        return front?[kCGWindowNumber as String] as? Int != Int(target.id)
+    }
+
     static func frame(of id: CGWindowID) -> CGRect? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
               let entry = list.first else { return nil }

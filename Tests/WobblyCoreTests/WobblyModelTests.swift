@@ -7,37 +7,6 @@ import XCTest
 @testable import WobblyCore
 
 final class WobblyModelTests: XCTestCase {
-    func testFastMeshMatchesPointSamplingOnDeformedWindow() {
-        let model = WobblyModel(size: SIMD2(1440, 900), origin: SIMD2(-1900, 40))
-        model.grab(at: SIMD2(-1400, 55))
-        model.moveGrab(to: SIMD2(-1100, 98), origin: SIMD2(-1600, 83))
-        model.step(0.04)
-        let deformer: WindowDeformer = model
-        var vertices: [SIMD4<Float>] = []
-        for tiles in [3, 14, 20] {
-            deformer.fillVertices(tilesX: tiles, tilesY: tiles, outset: (20, 10, 40, 50), into: &vertices)
-            XCTAssertEqual(vertices.count, (tiles + 3) * (tiles + 3))
-            for vertex in vertices {
-                let p = model.point(u: vertex.z, v: vertex.w)
-                XCTAssertEqual(p.x, vertex.x, accuracy: 0.001)
-                XCTAssertEqual(p.y, vertex.y, accuracy: 0.001)
-            }
-        }
-    }
-
-    func testShortcutEasingReducesDeformationWithoutMovingWindow() {
-        let origin = SIMD2<Float>(100, 40)
-        let model = WobblyModel(size: SIMD2(800, 600), origin: .zero, settings: .realistic)
-        model.grab(at: .zero)
-        model.moveGrab(to: origin, origin: origin)
-        let before = model.maxDisplacement
-        XCTAssertGreaterThan(before, 0)
-        model.easeTowardRest(0.035)
-        XCTAssertEqual(model.origin, origin)
-        XCTAssertGreaterThan(model.maxDisplacement, 0)
-        XCTAssertLessThan(model.maxDisplacement, before * 0.5)
-    }
-
     private let frame: Float = 1.0 / 120.0
     private let presets: [WobblySettings] = [.subtle, .realistic, .exaggerated, .extreme]
 

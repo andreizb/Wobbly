@@ -5,6 +5,13 @@ All notable changes to Wobbly are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Rework drag capture, presentation and recovery around a composited backdrop and deforming mesh.
+- Add experimental glass/material estimation, live capture feeds, and numeric drag measurements.
+- Extend automated coverage for capture alignment, mesh distortion, grip, prediction, shadows and transparency.
+- Real-window visual acceptance and multi-display validation remain pending.
+
 ## [0.1.1]
 
 ### Fixed

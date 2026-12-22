@@ -67,7 +67,7 @@ enum AXBridge {
     ]
 
     /// Bounded title validation only for the explicit Fn-Control gesture.
-    /// No pixel data is read until an actual press.
+    /// This probe only checks the Accessibility target.
     final class TitleProbe: @unchecked Sendable {
         private let info: WindowInfo
         private let point: CGPoint
@@ -98,9 +98,24 @@ enum AXBridge {
             // A blocked application must not hold up the global event tap.
             let now = DispatchTime.now()
             guard started.wait(timeout: now + .milliseconds(2)) == .success,
-                  done.wait(timeout: now + .milliseconds(12)) == .success else { return nil }
+                  done.wait(timeout: now + .milliseconds(24)) == .success else { return nil }
             return window
         }
+    }
+
+    private final class ResultBox: @unchecked Sendable { var window: AXUIElement? }
+
+    static func shortcutCandidate(_ info: WindowInfo, at point: CGPoint) -> AXUIElement? {
+        let box = ResultBox()
+        let group = DispatchGroup()
+        queue(for: info.pid).async(group: group) {
+            guard let window = findWindow(info, hitPoint: point), windowID(of: window) == info.id else { return }
+            AXUIElementSetMessagingTimeout(window, 0.18)
+            guard !isFullScreen(window) else { return }
+            box.window = window
+        }
+        guard group.wait(timeout: .now() + .milliseconds(32)) == .success else { return nil }
+        return box.window
     }
 
     static func titleBarCandidate(_ info: WindowInfo, at point: CGPoint, prepared: TitleProbe? = nil) -> AXUIElement? {
@@ -124,7 +139,7 @@ enum AXBridge {
         guard !hasFocusedSheet(window, pid: info.pid),
               windowID(of: window).map({ $0 == info.id }) ?? (frame(of: window).map { matches($0, info.frame) } ?? false),
               !isFullScreen(window) else { return nil }
-        AXUIElementSetMessagingTimeout(window, 0)
+        AXUIElementSetMessagingTimeout(window, 0.18)
         return window
     }
 
@@ -213,6 +228,7 @@ enum AXBridge {
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     }
 
@@ -265,7 +281,7 @@ final class CoalescingMover {
         lock.unlock()
     }
 
-    func move(_ window: AXUIElement, to point: CGPoint) {
+    func move(_ window: AXUIElement, to point: CGPoint, pid: pid_t? = nil) {
         lock.lock()
         pending = (window, point)
         let needsSchedule = !scheduled
@@ -273,7 +289,8 @@ final class CoalescingMover {
         lock.unlock()
         guard needsSchedule else { return }
 
-        AXBridge.queue(for: window).async { [self] in
+        let queue = pid.map { AXBridge.queue(for: $0) } ?? AXBridge.queue(for: window)
+        queue.async { [self] in
             lock.lock()
             let job = pending
             pending = nil

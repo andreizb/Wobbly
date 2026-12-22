@@ -33,6 +33,7 @@ final class EventTap: @unchecked Sendable {
     private var tap: CFMachPort?
     private let lock = NSLock()
     private var loop: CFRunLoop?
+    private var lastHover: UInt64 = 0
 
     init(handler: @escaping Handler) {
         self.handler = handler
@@ -40,7 +41,7 @@ final class EventTap: @unchecked Sendable {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown]
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown, .mouseMoved]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -94,6 +95,10 @@ final class EventTap: @unchecked Sendable {
             return false
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
+        if type == .mouseMoved {
+            guard !sequence.owned, event.timestamp &- lastHover >= 30_000_000 else { return false }
+            lastHover = event.timestamp
+        }
         // Only preflight a chord press. Modifier release has no gesture semantics.
         if type == .flagsChanged && (!WindowHandoff.isLayoutChord(event.flags) || sequence.owned) {
             return false
@@ -102,8 +107,8 @@ final class EventTap: @unchecked Sendable {
             keyCode: event.getIntegerValueField(.keyboardEventKeycode)) { return false }
         if type == .leftMouseDown {
             sequence.begin(owned: false)
-            if settings.enabled && (settings.modifier.matches(event.flags) || (settings.titleBarDrag && WindowHandoff.isLayoutChord(event.flags) && WindowHandoff.permitsTitleDrag(event.flags))) {
-                // Only an explicit shortcut needs a synchronous ownership decision.
+            if settings.enabled && (settings.modifier.matches(event.flags) || (settings.titleBarDrag && WindowHandoff.permitsTitleDrag(event.flags))) {
+                // Validate title bars before taking ownership of the mouse sequence.
                 let owned = DispatchQueue.main.sync { handler(type, event) }
                 sequence.begin(owned: owned)
                 return owned

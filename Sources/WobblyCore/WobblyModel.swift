@@ -95,7 +95,6 @@ public final class WobblyModel: WindowDeformer {
     private let stepsPerSecond: Float
     private var accumulator: Float = 0
     private var anchor: Int?
-    private var titleGrip: SIMD2<Float>?
     private var lastGrabPoint = SIMD2<Float>.zero
 
     public init(size: SIMD2<Float>, origin: SIMD2<Float>, settings: WobblySettings = .realistic) {
@@ -147,11 +146,8 @@ public final class WobblyModel: WindowDeformer {
     /// Pins the node closest to the cursor; from then on it moves with it.
     public func grab(at point: SIMD2<Float>) {
         if let anchor { immobile[anchor] = false }
-        let local = point - origin
-        titleGrip = local.y <= min(96, size.y * 0.25) ? local / size : nil
         let a = nearestObject(point)
         anchor = a
-        positions[a] = restPosition(a)
         immobile[a] = true
         velocities[a] = .zero
         lastGrabPoint = point
@@ -168,8 +164,7 @@ public final class WobblyModel: WindowDeformer {
     /// As in GNOME, the grabbed node stays pinned and the rest finishes wobbling around it.
     /// If the final destination is adjusted (e.g. below the menu bar), the node shifts with it.
     public func release(origin newOrigin: SIMD2<Float>) {
-        let correction = newOrigin - origin
-        for i in positions.indices { positions[i] += correction }
+        if let anchor { positions[anchor] += newOrigin - origin }
         origin = newOrigin
         isGrabbed = false
     }
@@ -249,17 +244,6 @@ public final class WobblyModel: WindowDeformer {
         return positions.indices.allSatisfy { simd_length(positions[$0] - restPosition($0)) < 0.5 }
     }
 
-    /// Relax toward the rigid frame while a native window shortcut is forming.
-    /// Use elapsed time so a 120 Hz screen has the same response as a 60 Hz one.
-    public func easeTowardRest(_ dt: Float) {
-        let remaining = exp(-max(0, dt) / 0.035)
-        for i in positions.indices {
-            let rest = restPosition(i)
-            positions[i] = rest + (positions[i] - rest) * remaining
-            velocities[i] *= remaining
-        }
-    }
-
     public func snapToRest() {
         for i in positions.indices {
             positions[i] = restPosition(i)
@@ -276,59 +260,17 @@ public final class WobblyModel: WindowDeformer {
 
     // MARK: - Sampling
 
-    /// A bicubic surface is separable. Collapse the four rows once per v, then
-    /// evaluate a single cubic per vertex. Reuse the same edge samples for the shadow.
-    public func fillVertices(tilesX: Int, tilesY: Int, outset: (left: Float, top: Float, right: Float, bottom: Float),
-                             into out: inout [SIMD4<Float>]) {
-        out.removeAll(keepingCapacity: true)
-        out.reserveCapacity((tilesX + 3) * (tilesY + 3))
-        for j in -1...tilesY + 1 {
-            let v: Float = j < 0 ? -outset.top / size.y : j > tilesY ? 1 + outset.bottom / size.y : Float(j) / Float(tilesY)
-            let y = min(1, max(0, v))
-            let row = surfaceRow(y)
-            for i in -1...tilesX + 1 {
-                let u: Float = i < 0 ? -outset.left / size.x : i > tilesX ? 1 + outset.right / size.x : Float(i) / Float(tilesX)
-                let x = min(1, max(0, u))
-                let p = anchored(row.sample(x), x, y)
-                let edge = SIMD2((u - x) * size.x, (v - y) * size.y)
-                out.append(SIMD4(p.x + edge.x, p.y + edge.y, u, v))
-            }
-        }
-    }
-
     /// Bicubic Bézier surface with the 16 nodes as control points (like the extension).
     public func displacement(u: Float, v: Float) -> SIMD2<Float> {
-        anchored(surfaceRow(v).sample(u), u, v) - (origin + SIMD2(u * size.x, v * size.y))
-    }
-
-    // A Bézier control node is not the surface point under the pointer.
-    // Constrain the rendered grip locally without damping the spring lattice.
-    // Keep the same continuous constraint during settling to avoid a release jump.
-    private func anchored(_ sample: SIMD2<Float>, _ u: Float, _ v: Float) -> SIMD2<Float> {
-        guard let grip = titleGrip else { return sample }
-        let uv = SIMD2(u, v)
-        let d = (uv - grip) * SIMD2(1.25, 1.5)
-        let t = min(1, simd_dot(d, d))
-        let rigid = origin + uv * size
-        return rigid + (sample - rigid) * (t * (2 - t))
-    }
-
-    private struct SurfaceRow {
-        let a, b, c, d: SIMD2<Float>
-        @inline(__always) func sample(_ u: Float) -> SIMD2<Float> {
-            let w = bernstein(u)
-            return (a * w.x + b * w.y) + (c * w.z + d * w.w)
+        let bu = bernstein(u)
+        let bv = bernstein(v)
+        var p = SIMD2<Float>.zero
+        for j in 0..<4 {
+            for i in 0..<4 {
+                p += (bv[j] * bu[i]) * positions[j * 4 + i]
+            }
         }
-    }
-
-    @inline(__always) private func surfaceRow(_ v: Float) -> SurfaceRow {
-        let b = bernstein(v)
-        @inline(__always) func column(_ i: Int) -> SIMD2<Float> {
-            let upper = positions[i] * b.x + positions[i + 4] * b.y
-            let lower = positions[i + 8] * b.z + positions[i + 12] * b.w
-            return upper + lower
-        }
-        return SurfaceRow(a: column(0), b: column(1), c: column(2), d: column(3))
+        return p - (origin + SIMD2(u * size.x, v * size.y))
     }
 }
 

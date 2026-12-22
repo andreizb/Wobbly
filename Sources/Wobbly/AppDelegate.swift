@@ -52,8 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        controller?.cancelAll()
         tap?.stop()
+        controller?.cancelAll(flush: true)
     }
 
     @discardableResult
@@ -173,34 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Reset to Defaults", action: #selector(resetToDefaults), keyEquivalent: ""))
         menu.addItem(.separator())
 
-        if let input = controller?.lastInputMS {
-            let frame = controller?.lastFrameMS.map { String(format: "%.1f ms", $0) } ?? "—"
-            menu.addItem(NSMenuItem(title: String(format: "Motion %.1f ms  ·  First frame %@", input, frame),
-                                    action: nil, keyEquivalent: ""))
-        }
-        if let controller {
-            let item = NSMenuItem(title: controller.comparisonMode == nil ? "Compare Drags…" : "Cancel Comparison",
-                                  action: #selector(toggleComparison), keyEquivalent: "")
-            item.isEnabled = settings.enabled && settings.titleBarDrag
-            menu.addItem(item)
-            if let mode = controller.comparisonMode {
-                let instruction = mode == .chord ? "Start with Fn + Control, release both while moving" :
-                    "Drag the same title bar normally for 2 seconds"
-                menu.addItem(NSMenuItem(title: "Next · " + mode.rawValue + " · " + instruction, action: nil, keyEquivalent: ""))
-            }
-            if let hint = controller.comparisonHint {
-                menu.addItem(NSMenuItem(title: hint, action: nil, keyEquivalent: ""))
-            }
-            if !controller.reports.isEmpty {
-                let results = NSMenuItem(title: "Drag Measurements", action: nil, keyEquivalent: "")
-                let details = NSMenu()
-                for report in controller.reports {
-                    if details.numberOfItems > 0 { details.addItem(.separator()) }
-                    for row in report.lines { details.addItem(NSMenuItem(title: row, action: nil, keyEquivalent: "")) }
-                }
-                results.submenu = details
-                menu.addItem(results)
-            }
+        if let summary = controller?.summary {
+            menu.addItem(NSMenuItem(title: summary, action: nil, keyEquivalent: ""))
         }
         if controller == nil {
             menu.addItem(NSMenuItem(title: "Metal Unavailable", action: nil, keyEquivalent: ""))
@@ -220,8 +194,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
         }
     }
-
-    @objc private func toggleComparison() { controller?.toggleComparison() }
 
     @objc private func toggleEnabled() {
         settings.enabled.toggle()
