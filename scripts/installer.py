@@ -354,11 +354,27 @@ def assemble_app_bundle(
 
     compile_app_icon(source_root, resources_dir, work_dir, actool)
 
+    # install.sh runs with umask 077 for private temp staging; normalize bundle
+    # permissions to standard macOS /Applications modes (0755 dirs/exe, 0644 data)
+    # before sealing the code signature.
+    dest_bundle.chmod(0o755)
+    for base, dirs, files in os.walk(dest_bundle):
+        Path(base).chmod(0o755)
+        for d in dirs:
+            (Path(base) / d).chmod(0o755)
+        for f in files:
+            p = Path(base) / f
+            p.chmod(0o755 if p == target_bin else 0o644)
+
     sign_cmd = ["/usr/bin/codesign", "--force", "--options", "runtime"]
     if identity.startswith("Developer ID Application:"):
         sign_cmd.append("--timestamp")
     sign_cmd += ["--sign", identity, str(dest_bundle)]
-    run(sign_cmd, capture=True)
+    old_umask = os.umask(0o022)
+    try:
+        run(sign_cmd, capture=True)
+    finally:
+        os.umask(old_umask)
 
     return verify_bundle(dest_bundle)
 

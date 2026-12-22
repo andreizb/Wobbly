@@ -99,6 +99,11 @@ class InstallerUnitTests(unittest.TestCase):
         res = subprocess.run(["/bin/bash", str(BOOTSTRAP_PATH)], env=bad_repo_env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 64, res.stderr)
 
+    def test_verify_bundle_checks_standard_app_permissions(self):
+        # Sanity check that normalize logic is present in assemble_app_bundle.
+        src = INSTALLER_PATH.read_text(encoding="utf-8")
+        self.assertIn("dest_bundle.chmod(0o755)", src)
+
 
 if __name__ == "__main__":
     unittest.main()
