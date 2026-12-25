@@ -23,7 +23,6 @@ struct WobbleMeasurement {
     var reference = false
     var referenceStage = 0
     var visibleAt: Double?
-    var predicted = false
     var estimatedMaterial = 0.0
     var liveFrames = 0
     var plateFrames = 0
@@ -64,7 +63,6 @@ struct WobbleMeasurement {
             "plateMasked": plateMasked ? 1 : 0,
             "failureStage": Double(failureStage.rawValue),
             "referenceStage": Double(referenceStage),
-            "predictedPickup": predicted ? 1 : 0,
             "estimatedMaterial": estimatedMaterial,
             "referenceRequested": referenceRequested ? 1 : 0,
             "appearanceReference": reference ? 1 : 0,

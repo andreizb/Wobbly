@@ -33,7 +33,9 @@ final class EventTap: @unchecked Sendable {
     private var tap: CFMachPort?
     private let lock = NSLock()
     private var loop: CFRunLoop?
-    private var lastHover: UInt64 = 0
+    /// Only button and key events reach Wobbly. Ordinary pointer movement must
+    /// never start a capture, so mouse-moved events are not observed at all.
+    static let eventTypes: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown]
 
     init(handler: @escaping Handler) {
         self.handler = handler
@@ -41,8 +43,7 @@ final class EventTap: @unchecked Sendable {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged, .keyDown, .mouseMoved]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        let mask = Self.eventTypes.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -95,10 +96,6 @@ final class EventTap: @unchecked Sendable {
             return false
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
-        if type == .mouseMoved {
-            guard !sequence.owned, event.timestamp &- lastHover >= 30_000_000 else { return false }
-            lastHover = event.timestamp
-        }
         // Only preflight a chord press. Modifier release has no gesture semantics.
         if type == .flagsChanged && (!WindowHandoff.isLayoutChord(event.flags) || sequence.owned) {
             return false

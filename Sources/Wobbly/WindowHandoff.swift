@@ -32,14 +32,29 @@ enum WindowHandoff {
         abs(current.width - initial.width) < 1 && abs(current.height - initial.height) < 1
     }
 
-    static func inPickupStrip(_ point: CGPoint, frame: CGRect) -> Bool {
-        guard frame.width >= 160, frame.height >= 90, frame.contains(point) else { return false }
-        let y = point.y - frame.minY
-        return y >= 5 && y <= 39 && point.x - frame.minX > 72 && frame.maxX - point.x > 12
-    }
+    /// A press becomes a drag only after at least one point of pointer movement.
+    /// No ScreenCaptureKit work starts before that, so hovering, plain clicks,
+    /// and settings or toolbar tab presses never begin a capture.
+    struct DragStartGate {
+        private var origin: CGPoint?
+        private var started = false
 
-    static func matchesPrediction(_ a: WindowInfo, _ b: WindowInfo, age: Double) -> Bool {
-        a.id != 0 && a.id == b.id && a.pid == b.pid && a.frame == b.frame && age >= 0 && age <= 0.66
+        mutating func press(at point: CGPoint) {
+            origin = point
+            started = false
+        }
+
+        mutating func moved(to point: CGPoint) -> Bool {
+            if started { return true }
+            guard let origin, hypot(point.x - origin.x, point.y - origin.y) >= 1 else { return false }
+            started = true
+            return true
+        }
+
+        mutating func release() {
+            origin = nil
+            started = false
+        }
     }
 
     static func dragOrigin(cursor: CGPoint, grip: CGPoint) -> CGPoint {

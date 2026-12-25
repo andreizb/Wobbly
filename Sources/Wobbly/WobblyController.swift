@@ -35,7 +35,6 @@ final class WindowPickup {
     private(set) var readingVisible = false
     private(set) var visibleAt: Double?
     private(set) var usableResult: PickupResult?
-    var usedPrediction = false
 
     init(_ info: WindowInfo, capture: WindowCapture, shadow: Bool, activating: Bool = false,
          overlayIDs: Set<CGWindowID> = []) {
@@ -310,11 +309,10 @@ final class WobblyController: NSObject {
     /// Polls the real window once during final restore (see `watchRealWindow`).
     private var watcher: DispatchSourceTimer?
     private var lastTick: CFTimeInterval = 0
-    private var precapture: WindowPickup?
-    private var hover: WindowPickup?
-    private var hoverTicket = 0
-    private var lastHover = -Double.infinity
-    private var hoverDelay: DispatchWorkItem?
+    /// Pickup created at the first drag movement for a window that must be raised first.
+    private var activatingPickup: WindowPickup?
+    /// Screen capture starts only after the press becomes a real drag.
+    private var dragGate = WindowHandoff.DragStartGate()
     private var pendingZoom: (element: AXUIElement, pid: pid_t)?
     private var zoomTimer: Timer?
     private var maximizedWindows: Set<CGWindowID> = []
@@ -327,14 +325,9 @@ final class WobblyController: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         windowObserver.onResize = { [weak self] element, pid in self?.windowResized(element, pid: pid) }
-        windowObserver.onWindowCreated = { [weak self] in self?.refreshCaptureContent() }
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(interrupted), name: name, object: nil)
-        }
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(
-                self, selector: #selector(refreshCaptureContent), name: name, object: nil)
         }
     }
 
@@ -352,31 +345,17 @@ final class WobblyController: NSObject {
 
     func warmUp() {
         prepareOverlays()
-        Task { await capture.warmUp() }
         windowObserver.start()
-    }
-
-    /// Keeps the capture's window list current so a drag never has to wait for it. Skipped mid-gesture:
-    /// raising the grabbed window activates its app, and the refresh would compete with that capture.
-    @objc private func refreshCaptureContent() {
-        clearHover()
-        guard session == nil, pendingClick == nil else { return }
-        Task { await capture.refreshContent() }
     }
 
     /// Returns true if the event should be swallowed.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
         switch type {
-        case .mouseMoved:
-            prepareHover(event)
-            return false
         case .leftMouseDown:
-            hoverTicket &+= 1
             if pendingClick != nil || session?.mouseDown == true { cancelAll() }
             let windows = WindowList()
             let consumed = mouseDown(event, windows: windows)
-            clearHover()
             resizeWatch = consumed ? nil : watchForResize(at: event.location, windows: windows)
             return consumed
         case .leftMouseDragged:
@@ -407,13 +386,13 @@ final class WobblyController: NSObject {
 
     /// Ends any running animation and leaves the real window where it belongs.
     func cancelAll(flush: Bool = false) {
-        clearHover()
+        dragGate.release()
         preparedTitle = nil
         pendingClick = nil
         resizeWatch = nil
-        precapture?.cancel()
+        activatingPickup?.cancel()
         overlays.forEach { $0.releaseReservation() }
-        precapture = nil
+        activatingPickup = nil
         pendingZoom = nil
         zoomTimer?.invalidate()
         zoomTimer = nil
@@ -462,8 +441,8 @@ final class WobblyController: NSObject {
         guard let info = WindowLocator.mouseTarget(event, in: windows) else { return false }
         if usesModifier {
             guard let ax = AXBridge.shortcutCandidate(info, at: point) else { return false }
+            dragGate.press(at: point)
             beginSession(info, at: point, ax: ax, title: false)
-            prefetch(info)
             return true
         }
 
@@ -474,7 +453,7 @@ final class WobblyController: NSObject {
               local.x >= Self.resizeBorder, info.frame.width - local.x >= Self.resizeBorder else { return false }
         guard let ax = AXBridge.titleBarCandidate(info, at: point, prepared: preparedTitle),
               let downEvent = event.copy() else { return false }
-        prefetch(info)
+        dragGate.press(at: point)
         pendingClick = PendingClick(window: info, point: point, ax: ax, downEvent: downEvent)
         startSafety()
         return true
@@ -482,26 +461,22 @@ final class WobblyController: NSObject {
 
     private func mouseDragged(to point: CGPoint, time: Double) -> Bool {
         if let pending = pendingClick {
-            guard hypot(point.x - pending.point.x, point.y - pending.point.y) >= 1 else { return true }
+            guard dragGate.moved(to: point) else { return true }
             pendingClick = nil
             beginSession(pending.window, at: pending.point, ax: pending.ax, title: true)
         }
         guard let session, session.mouseDown else { return false }
         let first = session.measured.start == nil
+        if first, !dragGate.moved(to: point) { return true }
         session.move(to: point, target: WindowHandoff.dragOrigin(cursor: point, grip: session.grabLocal), settings: session.physics, time: time)
         if first {
             let info = session.window
             let background = NSWorkspace.shared.frontmostApplication?.processIdentifier != info.pid
-            if background, let ax = session.axWindow {
+            if let ax = session.axWindow, background || WindowLocator.needsRaise(info) {
                 AXBridge.queue(for: info.pid).async { AXBridge.raise(ax, pid: info.pid) }
-                precapture?.cancel()
-                precapture = WindowPickup(info, capture: capture, shadow: settings.shadow, activating: true,
-                                          overlayIDs: overlayWindowIDs())
-            } else if let ax = session.axWindow, precapture?.usedPrediction != true, WindowLocator.needsRaise(info) {
-                AXBridge.queue(for: info.pid).async { AXBridge.raise(ax, pid: info.pid) }
-                precapture?.cancel()
-                precapture = WindowPickup(info, capture: capture, shadow: settings.shadow, activating: true,
-                                          overlayIDs: overlayWindowIDs())
+                activatingPickup?.cancel()
+                activatingPickup = WindowPickup(info, capture: capture, shadow: settings.shadow, activating: true,
+                                                overlayIDs: overlayWindowIDs())
             }
             startCapture(for: session)
             // Never let a stalled VisibleWindow reference block startup, and if
@@ -529,11 +504,9 @@ final class WobblyController: NSObject {
     }
 
     private func mouseUp(_ event: CGEvent) -> Bool {
+        dragGate.release()
         if let pending = pendingClick {
             pendingClick = nil
-            precapture?.cancel()
-            overlays.forEach { $0.releaseReservation() }
-            precapture = nil
             if session == nil { stopSafety() }
             replayClick(down: pending.downEvent, up: event)
             return true
@@ -545,8 +518,8 @@ final class WobblyController: NSObject {
 
     private func release(_ session: DragSession, at point: CGPoint) {
         guard session.measured.start != nil else {
-            precapture?.cancel()
-            precapture = nil
+            activatingPickup?.cancel()
+            activatingPickup = nil
             tearDown()
             return
         }
@@ -561,96 +534,6 @@ final class WobblyController: NSObject {
         for event in [down, up] {
             event.setIntegerValueField(.eventSourceUserData, value: Self.replayMarker)
             event.post(tap: .cgSessionEventTap)
-        }
-    }
-
-    private func clearHover() {
-        hoverTicket &+= 1
-        hoverDelay?.cancel()
-        hoverDelay = nil
-        hover?.cancel()
-        hover = nil
-    }
-
-    /// A single, short-lived, in-memory sample after a title-bar hover.
-    /// No polling, continuous stream or recording. Never look through a
-    /// covering window. Always revalidate identity and geometry on click.
-    private func prepareHover(_ event: CGEvent) {
-        guard session == nil, pendingClick == nil, precapture == nil,
-              settings.enabled, settings.titleBarDrag,
-              WindowHandoff.permitsTitleDrag(event.flags) else { clearHover(); return }
-        if let hover {
-            if WindowHandoff.inPickupStrip(event.location, frame: hover.window.frame) { return }
-            clearHover()
-        }
-        guard CACurrentMediaTime() - lastHover > 0.68 else { return }
-        schedulePickup(after: 19)
-    }
-
-    /// The event tap need not expose the receiving window ID on mouseMoved.
-    /// Resolve it from a single live stack query once the pointer slows down.
-    private func schedulePickup(after delay: Int, expected: WindowInfo? = nil) {
-        hoverDelay?.cancel()
-        hoverTicket &+= 1
-        let ticket = hoverTicket
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, self.hoverTicket == ticket, self.session == nil, self.pendingClick == nil,
-                  self.settings.enabled, self.settings.titleBarDrag,
-                  self.hover == nil, self.precapture == nil, !CGEventSource.buttonState(.combinedSessionState, button: .left),
-                  let point = CGEvent(source: nil)?.location, let info = WindowLocator.window(at: point),
-                  WindowHandoff.inPickupStrip(point, frame: info.frame),
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == info.pid,
-                  self.capture.canReferenceIfActive(info) else { return }
-            if let expected, expected.id != info.id || expected.pid != info.pid { return }
-            AXBridge.queue(for: info.pid).async { [weak self] in
-                guard AXBridge.titleBarWindow(info, at: point) != nil else { return }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.hoverTicket == ticket, self.session == nil, self.pendingClick == nil,
-                          self.hover == nil, self.precapture == nil, self.settings.enabled, self.settings.titleBarDrag,
-                          NSWorkspace.shared.frontmostApplication?.processIdentifier == info.pid,
-                          let current = CGEvent(source: nil)?.location, hypot(current.x - point.x, current.y - point.y) < 14,
-                          WindowHandoff.inPickupStrip(current, frame: info.frame),
-                          WindowLocator.frame(of: info.id) == info.frame else { return }
-                    let sample = WindowPickup(info, capture: self.capture, shadow: self.settings.shadow,
-                                              overlayIDs: self.overlayWindowIDs())
-                    self.lastHover = CACurrentMediaTime()
-                    self.hover = sample
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(660)) { [weak self, weak sample] in
-                        guard let self, let sample, self.hover === sample else { return }
-                        self.clearHover()
-                    }
-                }
-            }
-        }
-        hoverDelay = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: item)
-    }
-
-    private func prefetch(_ info: WindowInfo) {
-        precapture?.cancel()
-        let early: WindowPickup
-        if let hover, WindowHandoff.matchesPrediction(hover.window, info, age: CACurrentMediaTime() - hover.startedAt),
-           NSWorkspace.shared.frontmostApplication?.processIdentifier == info.pid {
-            self.hover = nil
-            early = hover
-            early.usedPrediction = true
-        } else {
-            early = WindowPickup(info, capture: capture, shadow: settings.shadow, overlayIDs: overlayWindowIDs())
-        }
-        precapture = early
-        // Run the window ordering outside the event tap callback.
-        Task { [weak self, weak early] in
-            guard let self, let early,
-                  self.precapture === early || self.session?.pickup === early else { return }
-            self.prepareOverlays()
-            self.overlays.first { $0.screenRect.intersects(info.frame) }?.warmUp(reserve: true)
-        }
-        // A held click must not retain a stale capture indefinitely.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak early] in
-            guard let self, let early, self.precapture === early else { return }
-            early.cancel()
-            self.precapture = nil
-            self.overlays.forEach { $0.releaseReservation() }
         }
     }
 
@@ -788,8 +671,8 @@ final class WobblyController: NSObject {
     // MARK: - Capture, Plate Masking, Live Feeds & Dynamic Glass
 
     private func startCapture(for session: DragSession) {
-        let early = precapture
-        precapture = nil
+        let early = activatingPickup
+        activatingPickup = nil
         let info = session.window
         let useShadow = settings.shadow
         if let early, early.windowID == info.id, early.window.frame == info.frame,
@@ -1171,7 +1054,6 @@ final class WobblyController: NSObject {
             session.measured.reference = session.pickup?.hadReference == true
             session.measured.referenceStage = session.pickup?.status ?? 0
             session.measured.visibleAt = session.pickup?.visibleAt
-            session.measured.predicted = session.pickup?.usedPrediction == true
             session.measured.referenceRequested = session.pickup?.requesting == true
             session.pickup?.cancel()
             session.pickup = nil
@@ -1197,14 +1079,8 @@ final class WobblyController: NSObject {
             }
         }
         if pendingClick == nil { stopSafety() }
-        let justRestored = session.flatMap { active -> WindowInfo? in
-            guard case .closing = active.phase, active.startedOnTitleBar, active.didPresent,
-                  !active.mouseDown, active.measured.start != nil else { return nil }
-            return active.window
-        }
         clearOverlays()
         session = nil
-        if let justRestored, pendingClick == nil { schedulePickup(after: 12, expected: justRestored) }
     }
 
     private func clearOverlays() {
@@ -1241,7 +1117,6 @@ final class WobblyController: NSObject {
         overlays.forEach { $0.close() }
         overlays = []
         prepareOverlays()
-        Task { await capture.refreshContent() }
     }
 }
 

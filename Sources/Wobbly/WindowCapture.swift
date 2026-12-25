@@ -248,22 +248,6 @@ final class WindowCapture {
         return result
     }
 
-    /// The first capture in a process is much slower than the rest: take a tiny one at launch
-    /// so the first drag doesn't pay for it. Also ensure our own process is visible in the cache.
-    func warmUp() async {
-        guard let window = await refreshContent()?.windows.first(where: {
-            $0.isOnScreen && $0.windowLayer == 0 && $0.frame.width >= 1 && $0.frame.height >= 1
-        }) else { return }
-        let config = configuration(width: 16, height: 16, shadow: false)
-        config.scalesToFit = true
-        _ = try? await SCScreenshotManager.captureSampleBuffer(
-            contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
-        if !hasOwnApplication() {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            await refreshContent()
-        }
-    }
-
     /// Room around the window for its shadow (an active window's reaches ~56 pt sideways and ~72 pt down).
     private static let shadowRoom: CGFloat = 100
 

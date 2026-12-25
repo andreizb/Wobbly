@@ -10,7 +10,6 @@ import AppKit
 @MainActor
 final class WindowObserver {
     var onResize: ((AXUIElement, pid_t) -> Void)?
-    var onWindowCreated: (() -> Void)?
 
     private var observer: AXObserver?
     private var observedPID: pid_t = 0
@@ -40,7 +39,6 @@ final class WindowObserver {
             let refcon = Unmanaged.passUnretained(self).toOpaque()
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.25)
-            AXObserverAddNotification(observer, app, kAXWindowCreatedNotification as CFString, refcon)
             AXObserverAddNotification(observer, app, kAXWindowResizedNotification as CFString, refcon)
 
             // Besides the app-level notification, register each window too: not every app sends the former.
@@ -68,16 +66,6 @@ final class WindowObserver {
     }
 
     fileprivate func handle(_ element: AXUIElement, notification: String) {
-        if notification == kAXWindowCreatedNotification as String {
-            if let observer {
-                AXBridge.queue(for: observedPID).async { [self] in
-                    AXObserverAddNotification(observer, element, kAXResizedNotification as CFString,
-                                              Unmanaged.passUnretained(self).toOpaque())
-                }
-            }
-            onWindowCreated?()
-            return
-        }
         onResize?(element, observedPID)
     }
 }
